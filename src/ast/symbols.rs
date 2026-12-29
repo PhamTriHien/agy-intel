@@ -66,16 +66,22 @@ pub fn parse_source(lang: LangId, source: &str) -> Result<tree_sitter::Tree, Str
 }
 
 pub fn extract_file_symbols(path: &Path, opts: &SymbolOptions) -> Result<FileOutline, String> {
-    let lang = LangId::from_extension(path).ok_or_else(|| {
+    if LangId::from_extension(path).is_none() {
+        return Err(format!(
+            "unsupported file extension for Tree-sitter AST: {}",
+            path.display()
+        ));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    let source = std::str::from_utf8(&bytes)
+        .map_err(|_| format!("non-UTF-8 source file: {}", path.display()))?;
+    let lang = LangId::detect_for_file(path, source).ok_or_else(|| {
         format!(
             "unsupported file extension for Tree-sitter AST: {}",
             path.display()
         )
     })?;
-    let bytes = std::fs::read(path)
-        .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
-    let source = std::str::from_utf8(&bytes)
-        .map_err(|_| format!("non-UTF-8 source file: {}", path.display()))?;
     extract_source_symbols(lang, source, opts)
 }
 

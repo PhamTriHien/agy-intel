@@ -1,6 +1,7 @@
 use agy_intel::ast::languages::LangId;
 use agy_intel::ast::query::{run_ast_query, AstQueryMode, AstQueryParams};
-use agy_intel::ast::symbols::{extract_source_symbols, SymbolOptions};
+use agy_intel::ast::symbols::{extract_file_symbols, extract_source_symbols, SymbolOptions};
+use agy_intel::util::paths::collect_source_files;
 
 #[test]
 fn parses_all_ten_dialects_cleanly() {
@@ -218,4 +219,76 @@ pub fn verify_payload(buf: &[u8]) -> bool {
     .unwrap();
     assert!(sexpr_out.contains("@fn_name") && sexpr_out.contains("compute_checksum"));
     assert!(sexpr_out.contains("verify_payload"));
+}
+
+#[test]
+fn cpp_header_auto_detected_while_plain_c_header_stays_c() {
+    let dir = tempfile::tempdir().unwrap();
+    let cpp_h = dir.path().join("widget.h");
+    std::fs::write(
+        &cpp_h,
+        "#pragma once\nnamespace ui {\ntemplate <typename T>\nclass Button {\npublic:\n    void click(T payload) {}\n};\n}\n",
+    )
+    .unwrap();
+
+    let c_h = dir.path().join("legacy.h");
+    std::fs::write(
+        &c_h,
+        "#ifndef LEGACY_H\n#define LEGACY_H\ntypedef struct Packet { int id; } Packet;\nint parse_packet(const Packet* p);\n#endif\n",
+    )
+    .unwrap();
+
+    let cpp_outline = extract_file_symbols(&cpp_h, &SymbolOptions::default()).unwrap();
+    assert_eq!(cpp_outline.lang, LangId::Cpp);
+    assert!(
+        cpp_outline.errors.is_empty(),
+        "unexpected C++ header syntax errors: {:?}",
+        cpp_outline.errors
+    );
+    assert_eq!(cpp_outline.symbols[0].name, "ui");
+
+    let c_outline = extract_file_symbols(&c_h, &SymbolOptions::default()).unwrap();
+    assert_eq!(c_outline.lang, LangId::C);
+    assert!(
+        c_outline.errors.is_empty(),
+        "unexpected plain C header syntax errors: {:?}",
+        c_outline.errors
+    );
+}
+
+#[test]
+fn ast_query_parallel_multifile_and_truncation_reporting() {
+    let dir = tempfile::tempdir().unwrap();
+    for idx in 0..12 {
+        let fname = format!("m{idx:02}.rs");
+        std::fs::write(
+            dir.path().join(fname),
+            format!("pub fn worker_{idx:02}() -> usize {{ {idx} }}\n"),
+        )
+        .unwrap();
+    }
+
+    let out = run_ast_query(&AstQueryParams {
+        base_cwd: dir.path().to_path_buf(),
+        mode: AstQueryMode::Definitions,
+        symbols: vec!["worker_*".to_string()],
+        paths: None,
+        language: Some(LangId::Rust),
+        query: None,
+        max_results: Some(50),
+    })
+    .unwrap();
+
+    assert!(
+        out.contains("12 match(es) (12 file(s) scanned)"),
+        "expected parallel scan of all 12 files, got:\n{out}"
+    );
+    let pos_00 = out.find("m00.rs").expect("m00.rs present");
+    let pos_11 = out.find("m11.rs").expect("m11.rs present");
+    assert!(pos_00 < pos_11, "parallel AST results must stay in sorted file order");
+
+    let capped = collect_source_files(dir.path(), None, Some(LangId::Rust), 5).unwrap();
+    assert_eq!(capped.files.len(), 5);
+    assert_eq!(capped.total_matched, 12);
+    assert!(capped.truncated);
 }

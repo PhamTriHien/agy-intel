@@ -47,6 +47,20 @@ impl LangId {
         }
     }
 
+    pub fn detect_for_file(path: &Path, source: &str) -> Option<Self> {
+        let base = Self::from_extension(path)?;
+        if base == Self::C
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("h"))
+            && (has_cpp_sibling(path) || looks_like_cpp_header(source))
+        {
+            return Some(Self::Cpp);
+        }
+        Some(base)
+    }
+
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "rust" | "rs" => Some(Self::Rust),
@@ -111,4 +125,79 @@ impl LangId {
     pub fn abi_version(&self) -> usize {
         self.ts_language().abi_version()
     }
+}
+
+fn has_cpp_sibling(path: &Path) -> bool {
+    for ext in ["cpp", "cc", "cxx", "hpp"] {
+        if path.with_extension(ext).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_cpp_header(source: &str) -> bool {
+    let mut in_block_comment = false;
+    for raw_line in source.lines().take(400) {
+        let mut line = raw_line.trim();
+        if in_block_comment {
+            if let Some(end_idx) = line.find("*/") {
+                in_block_comment = false;
+                line = line[end_idx + 2..].trim();
+            } else {
+                continue;
+            }
+        }
+        if let Some(start_idx) = line.find("/*") {
+            if let Some(end_rel) = line[start_idx + 2..].find("*/") {
+                let before = &line[..start_idx];
+                let after = &line[start_idx + 2 + end_rel + 2..];
+                let combined = format!("{before} {after}");
+                if line_has_cpp_marker(combined.trim()) {
+                    return true;
+                }
+                continue;
+            } else {
+                in_block_comment = true;
+                line = line[..start_idx].trim();
+            }
+        }
+        if let Some(comment_idx) = line.find("//") {
+            line = line[..comment_idx].trim();
+        }
+        if line.is_empty() {
+            continue;
+        }
+        if line_has_cpp_marker(line) {
+            return true;
+        }
+    }
+    false
+}
+
+fn line_has_cpp_marker(line: &str) -> bool {
+    const PREFIX_OR_SUBSTR: &[&str] = &[
+        "namespace ",
+        "using namespace ",
+        "template<",
+        "template <",
+        "std::",
+        "constexpr ",
+        "nullptr",
+        "typename ",
+        "public:",
+        "private:",
+        "protected:",
+        "virtual ",
+        "#include <iostream>",
+        "#include <vector>",
+        "#include <string>",
+        "#include <memory>",
+        "#include <optional>",
+        "#include <unordered_map>",
+    ];
+    if line.starts_with("class ") || line.contains(" class ") {
+        return true;
+    }
+    PREFIX_OR_SUBSTR.iter().any(|m| line.contains(m))
 }

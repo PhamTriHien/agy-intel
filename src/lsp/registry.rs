@@ -188,6 +188,91 @@ pub async fn probe_lsp_family(family: LspFamily, force_refresh: bool) -> LspAvai
     probed
 }
 
+pub fn fast_detect_lsp_label(family: LspFamily) -> Option<&'static str> {
+    if std::env::var(family.env_override_key())
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return Some(match family {
+            LspFamily::Rust => "rust (custom)",
+            LspFamily::Dart => "dart (custom)",
+            LspFamily::TypeScript => "ts/js (custom)",
+            LspFamily::Python => "python (custom)",
+            LspFamily::Cpp => "c/cpp (custom)",
+            LspFamily::Go => "go (custom)",
+            LspFamily::Java => "java (custom)",
+        });
+    }
+
+    match family {
+        LspFamily::Rust => {
+            let found = which::which("rust-analyzer").ok()?;
+            if rustup_has_installed_ra(&found) {
+                Some("rust (rust-analyzer)")
+            } else {
+                None
+            }
+        }
+        LspFamily::Dart => locate_candidate_binary(LspFamily::Dart, "dart")
+            .map(|_| "dart (dart language-server)"),
+        LspFamily::TypeScript => {
+            if which::which("vtsls").is_ok() {
+                Some("ts/js (vtsls)")
+            } else if which::which("typescript-language-server").is_ok() {
+                Some("ts/js (typescript-language-server)")
+            } else {
+                None
+            }
+        }
+        LspFamily::Python => {
+            if which::which("basedpyright-langserver").is_ok() {
+                Some("python (basedpyright)")
+            } else if which::which("pyright-langserver").is_ok() {
+                Some("python (pyright)")
+            } else if which::which("pylsp").is_ok() {
+                Some("python (pylsp)")
+            } else {
+                None
+            }
+        }
+        LspFamily::Cpp => which::which("clangd").ok().map(|_| "c/cpp (clangd)"),
+        LspFamily::Go => which::which("gopls").ok().map(|_| "go (gopls)"),
+        LspFamily::Java => which::which("jdtls").ok().map(|_| "java (jdtls)"),
+    }
+}
+
+fn rustup_has_installed_ra(found_ra: &Path) -> bool {
+    let path_low = found_ra.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    if !path_low.contains("/.cargo/bin/") {
+        return true;
+    }
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(|h| PathBuf::from(h).join(".rustup"))
+        });
+    let Some(home) = rustup_home else {
+        return true;
+    };
+    let toolchains_dir = home.join("toolchains");
+    let Ok(entries) = std::fs::read_dir(&toolchains_dir) else {
+        return true;
+    };
+    let bin_name = if cfg!(windows) {
+        "rust-analyzer.exe"
+    } else {
+        "rust-analyzer"
+    };
+    for entry in entries.flatten() {
+        if entry.path().join("bin").join(bin_name).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
 async fn probe_lsp_uncached(family: LspFamily) -> LspAvailability {
     let env_key = family.env_override_key();
     if let Ok(raw_override) = std::env::var(env_key) {

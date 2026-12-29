@@ -241,3 +241,82 @@ fn mcp_content_length_framing_works() {
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn mcp_concurrent_requests_do_not_block_fast_calls() {
+    let bin = env!("CARGO_BIN_EXE_agy-intel");
+    let repo_root = env!("CARGO_MANIFEST_DIR");
+
+    let mut child = Command::new(bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn agy-intel");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    // Handshake first
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "concurrency-test", "version": "1.0" }
+            }
+        }))
+        .unwrap()
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut init_line = String::new();
+    reader.read_line(&mut init_line).unwrap();
+
+    // Fire slow request #101 (3s sleep) and fast request #102 (ping) back-to-back without waiting
+    let slow_req = json!({
+        "jsonrpc": "2.0",
+        "id": 101,
+        "method": "tools/call",
+        "params": {
+            "name": "run_checks",
+            "arguments": {
+                "cwd": repo_root,
+                "commands": [
+                    { "name": "hold-3s", "command": "Start-Sleep -Seconds 3" }
+                ]
+            }
+        }
+    });
+    let fast_req = json!({
+        "jsonrpc": "2.0",
+        "id": 102,
+        "method": "ping"
+    });
+
+    writeln!(stdin, "{}", serde_json::to_string(&slow_req).unwrap()).unwrap();
+    writeln!(stdin, "{}", serde_json::to_string(&fast_req).unwrap()).unwrap();
+    stdin.flush().unwrap();
+
+    let mut first_line = String::new();
+    reader.read_line(&mut first_line).unwrap();
+    let first_resp: Value = serde_json::from_str(&first_line).unwrap();
+
+    let mut second_line = String::new();
+    reader.read_line(&mut second_line).unwrap();
+    let second_resp: Value = serde_json::from_str(&second_line).unwrap();
+
+    assert_eq!(
+        first_resp["id"], 102,
+        "fast concurrent request #102 must finish before slow #101; got first={first_resp}, second={second_resp}"
+    );
+    assert_eq!(second_resp["id"], 101);
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}

@@ -404,6 +404,19 @@ impl LspPool {
             .language
             .as_deref()
             .and_then(LangId::from_name)
+            .or_else(|| {
+                if file_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("h"))
+                {
+                    std::fs::read_to_string(&file_path)
+                        .ok()
+                        .and_then(|src| LangId::detect_for_file(&file_path, &src))
+                } else {
+                    None
+                }
+            })
             .or_else(|| LangId::from_extension(&file_path))
             .ok_or_else(|| {
                 format!(

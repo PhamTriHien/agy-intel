@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 
+use crate::lsp::registry::{fast_detect_lsp_label, LspFamily};
 use crate::util::paths::{is_drive_or_fs_root, normalize_existing_path};
 
 #[cfg(windows)]
@@ -148,6 +149,10 @@ pub async fn build_snapshot_text(workspace: &Path) -> String {
             .collect();
         if !manifests.is_empty() {
             let _ = writeln!(out, "Project: {}", manifests.join(", "));
+            let ready_lsps = detect_ready_lsps_for_manifests(&manifests);
+            if !ready_lsps.is_empty() {
+                let _ = writeln!(out, "Live LSP ready: {}", ready_lsps.join(", "));
+            }
         }
     }
 
@@ -172,6 +177,31 @@ pub async fn build_snapshot_text(workspace: &Path) -> String {
     }
 
     out
+}
+
+fn detect_ready_lsps_for_manifests(manifests: &[&str]) -> Vec<&'static str> {
+    let mut families = Vec::new();
+    for m in manifests {
+        let fam = match *m {
+            "Cargo.toml" => Some(LspFamily::Rust),
+            "pubspec.yaml" => Some(LspFamily::Dart),
+            "tsconfig.json" | "package.json" => Some(LspFamily::TypeScript),
+            "pyproject.toml" => Some(LspFamily::Python),
+            "go.mod" => Some(LspFamily::Go),
+            "CMakeLists.txt" => Some(LspFamily::Cpp),
+            "pom.xml" | "build.gradle" | "build.gradle.kts" => Some(LspFamily::Java),
+            _ => None,
+        };
+        if let Some(f) = fam {
+            if !families.contains(&f) {
+                families.push(f);
+            }
+        }
+    }
+    families
+        .into_iter()
+        .filter_map(fast_detect_lsp_label)
+        .collect()
 }
 
 fn has_git_repo(dir: &Path) -> bool {

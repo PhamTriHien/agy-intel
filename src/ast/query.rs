@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Node, Query, QueryCursor};
@@ -12,9 +14,16 @@ use crate::ast::symbols::{
 };
 use crate::util::paths::{collect_source_files, display_relative};
 
-const MAX_FILES_SCANNED: usize = 600;
+const MAX_FILES_SCANNED: usize = 4000;
 const DEFAULT_MAX_RESULTS: usize = 80;
 const MAX_ALLOWED_RESULTS: usize = 200;
+
+#[derive(Debug, Clone, Copy)]
+struct ScanMeta {
+    scanned: usize,
+    total_matched: usize,
+    truncated: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AstQueryMode {
@@ -57,37 +66,127 @@ pub fn run_ast_query(params: &AstQueryParams) -> Result<String, String> {
         .unwrap_or(DEFAULT_MAX_RESULTS)
         .clamp(1, MAX_ALLOWED_RESULTS);
 
-    let files = collect_source_files(
+    let collected = collect_source_files(
         &params.base_cwd,
         params.paths.as_deref(),
         params.language,
         MAX_FILES_SCANNED,
     )?;
 
-    if files.is_empty() {
+    if collected.files.is_empty() {
         return Ok("No matching source files found.".to_string());
     }
 
+    let meta = ScanMeta {
+        scanned: collected.files.len(),
+        total_matched: collected.total_matched,
+        truncated: collected.truncated,
+    };
+
     match params.mode {
-        AstQueryMode::Definitions => query_definitions(&params.base_cwd, &files, &params.symbols, limit),
-        AstQueryMode::References => query_references(&params.base_cwd, &files, &params.symbols, limit),
-        AstQueryMode::Calls => query_calls(&params.base_cwd, &files, &params.symbols, limit),
-        AstQueryMode::Imports => query_imports(&params.base_cwd, &files, &params.symbols, limit),
+        AstQueryMode::Definitions => query_definitions(
+            &params.base_cwd,
+            &collected.files,
+            params.language,
+            &params.symbols,
+            limit,
+            meta,
+        ),
+        AstQueryMode::References => query_references(
+            &params.base_cwd,
+            &collected.files,
+            params.language,
+            &params.symbols,
+            limit,
+            meta,
+        ),
+        AstQueryMode::Calls => query_calls(
+            &params.base_cwd,
+            &collected.files,
+            params.language,
+            &params.symbols,
+            limit,
+            meta,
+        ),
+        AstQueryMode::Imports => query_imports(
+            &params.base_cwd,
+            &collected.files,
+            params.language,
+            &params.symbols,
+            limit,
+            meta,
+        ),
         AstQueryMode::TreeSitterQuery => query_sexpr(
             &params.base_cwd,
-            &files,
+            &collected.files,
             params.language,
             params.query.as_deref(),
             limit,
+            meta,
         ),
     }
+}
+
+fn map_files_parallel<T, F>(files: &[PathBuf], per_file: F) -> Vec<T>
+where
+    T: Send,
+    F: Fn(&Path) -> Option<T> + Sync,
+{
+    if files.len() < 8 {
+        return files.iter().filter_map(|p| per_file(p)).collect();
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 6))
+        .unwrap_or(4)
+        .min(files.len());
+    let next_idx = AtomicUsize::new(0);
+    let results: Mutex<Vec<(usize, T)>> = Mutex::new(Vec::new());
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= files.len() {
+                        break;
+                    }
+                    if let Some(val) = per_file(&files[idx]) {
+                        local.push((idx, val));
+                    }
+                }
+                if !local.is_empty() {
+                    if let Ok(mut guard) = results.lock() {
+                        guard.append(&mut local);
+                    }
+                }
+            });
+        }
+    });
+
+    let mut collected = results.into_inner().unwrap_or_default();
+    collected.sort_by_key(|(idx, _)| *idx);
+    collected.into_iter().map(|(_, v)| v).collect()
+}
+
+fn detect_filtered_lang(file: &Path, source: &str, filter: Option<LangId>) -> Option<LangId> {
+    let lang = LangId::detect_for_file(file, source)?;
+    if let Some(expected) = filter {
+        if lang != expected {
+            return None;
+        }
+    }
+    Some(lang)
 }
 
 fn query_definitions(
     base_cwd: &Path,
     files: &[PathBuf],
+    lang_filter: Option<LangId>,
     symbols: &[String],
     limit: usize,
+    meta: ScanMeta,
 ) -> Result<String, String> {
     if symbols.is_empty() {
         return Err("mode 'definitions' requires non-empty 'symbols'".to_string());
@@ -98,39 +197,42 @@ fn query_definitions(
         include_errors: false,
         kinds: Vec::new(),
     };
+
+    let per_file_hits = map_files_parallel(files, |file| {
+        let source = std::fs::read_to_string(file).ok()?;
+        let lang = detect_filtered_lang(file, &source, lang_filter)?;
+        let outline = extract_source_symbols(lang, &source, &opts).ok()?;
+        let rel = display_relative(base_cwd, file);
+        let mut exact = Vec::new();
+        let mut fuzzy = Vec::new();
+        collect_matching_defs(&rel, &outline.symbols, symbols, None, &mut exact, &mut fuzzy);
+        if exact.is_empty() && fuzzy.is_empty() {
+            None
+        } else {
+            Some((exact, fuzzy))
+        }
+    });
+
     let mut exact_hits = Vec::new();
     let mut fuzzy_hits = Vec::new();
-
-    for file in files {
-        let Some(lang) = LangId::from_extension(file) else {
-            continue;
-        };
-        let Ok(source) = std::fs::read_to_string(file) else {
-            continue;
-        };
-        let Ok(outline) = extract_source_symbols(lang, &source, &opts) else {
-            continue;
-        };
-        let rel = display_relative(base_cwd, file);
-        collect_matching_defs(
-            &rel,
-            &outline.symbols,
-            symbols,
-            None,
-            &mut exact_hits,
-            &mut fuzzy_hits,
-        );
+    for (mut ex, mut fz) in per_file_hits {
+        exact_hits.append(&mut ex);
+        fuzzy_hits.append(&mut fz);
         if exact_hits.len() >= limit {
+            exact_hits.truncate(limit);
             break;
         }
     }
 
-    let chosen = if !exact_hits.is_empty() {
+    let mut chosen = if !exact_hits.is_empty() {
         exact_hits
     } else {
         fuzzy_hits
     };
-    format_hit_list("AST definitions", files.len(), chosen, limit)
+    if chosen.len() > limit {
+        chosen.truncate(limit);
+    }
+    format_hit_list("AST definitions", meta, chosen, limit)
 }
 
 fn collect_matching_defs(
@@ -196,34 +298,31 @@ fn matches_pattern(candidate: &str, pattern: &str) -> bool {
 fn query_references(
     base_cwd: &Path,
     files: &[PathBuf],
+    lang_filter: Option<LangId>,
     symbols: &[String],
     limit: usize,
+    meta: ScanMeta,
 ) -> Result<String, String> {
     if symbols.is_empty() {
         return Err("mode 'references' requires non-empty 'symbols'".to_string());
     }
-    let target_set: HashSet<&str> = symbols.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-    let mut hits = Vec::new();
+    let target_set: HashSet<&str> = symbols
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
 
-    for file in files {
-        if hits.len() >= limit {
-            break;
-        }
-        let Some(lang) = LangId::from_extension(file) else {
-            continue;
-        };
-        let Ok(source) = std::fs::read_to_string(file) else {
-            continue;
-        };
+    let per_file = map_files_parallel(files, |file| {
+        let source = std::fs::read_to_string(file).ok()?;
         if !target_set.iter().any(|sym| source.contains(sym)) {
-            continue;
+            return None;
         }
-        let Ok(tree) = parse_source(lang, &source) else {
-            continue;
-        };
+        let lang = detect_filtered_lang(file, &source, lang_filter)?;
+        let tree = parse_source(lang, &source).ok()?;
         let lines: Vec<&str> = source.lines().collect();
         let rel = display_relative(base_cwd, file);
         let mut scope_stack = Vec::new();
+        let mut file_hits = Vec::new();
         walk_references(
             lang,
             tree.root_node(),
@@ -232,14 +331,28 @@ fn query_references(
             &rel,
             &target_set,
             &mut scope_stack,
-            &mut hits,
+            &mut file_hits,
             limit,
         );
+        if file_hits.is_empty() {
+            None
+        } else {
+            Some(file_hits)
+        }
+    });
+
+    let mut hits = Vec::new();
+    for mut fh in per_file {
+        hits.append(&mut fh);
+        if hits.len() >= limit {
+            hits.truncate(limit);
+            break;
+        }
     }
 
     format_hit_list(
         "AST references (excluding comments & string literals)",
-        files.len(),
+        meta,
         hits,
         limit,
     )
@@ -344,32 +457,29 @@ pub fn is_identifier_kind(kind: &str) -> bool {
 fn query_calls(
     base_cwd: &Path,
     files: &[PathBuf],
+    lang_filter: Option<LangId>,
     symbols: &[String],
     limit: usize,
+    meta: ScanMeta,
 ) -> Result<String, String> {
-    let target_set: HashSet<&str> = symbols.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-    let mut hits = Vec::new();
-    let mut seen: HashSet<(String, usize, usize, String)> = HashSet::new();
+    let target_set: HashSet<&str> = symbols
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
 
-    for file in files {
-        if hits.len() >= limit {
-            break;
-        }
-        let Some(lang) = LangId::from_extension(file) else {
-            continue;
-        };
-        let Ok(source) = std::fs::read_to_string(file) else {
-            continue;
-        };
+    let per_file = map_files_parallel(files, |file| {
+        let source = std::fs::read_to_string(file).ok()?;
         if !target_set.is_empty() && !target_set.iter().any(|sym| source.contains(sym)) {
-            continue;
+            return None;
         }
-        let Ok(tree) = parse_source(lang, &source) else {
-            continue;
-        };
+        let lang = detect_filtered_lang(file, &source, lang_filter)?;
+        let tree = parse_source(lang, &source).ok()?;
         let lines: Vec<&str> = source.lines().collect();
         let rel = display_relative(base_cwd, file);
         let mut scope_stack = Vec::new();
+        let mut seen = HashSet::new();
+        let mut file_hits = Vec::new();
         walk_calls(
             lang,
             tree.root_node(),
@@ -379,12 +489,26 @@ fn query_calls(
             &target_set,
             &mut scope_stack,
             &mut seen,
-            &mut hits,
+            &mut file_hits,
             limit,
         );
+        if file_hits.is_empty() {
+            None
+        } else {
+            Some(file_hits)
+        }
+    });
+
+    let mut hits = Vec::new();
+    for mut fh in per_file {
+        hits.append(&mut fh);
+        if hits.len() >= limit {
+            hits.truncate(limit);
+            break;
+        }
     }
 
-    format_hit_list("AST call sites", files.len(), hits, limit)
+    format_hit_list("AST call sites", meta, hits, limit)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -457,7 +581,11 @@ fn walk_calls(
     }
 }
 
-fn extract_call_callee<'a>(lang: LangId, node: Node<'a>, source: &str) -> Option<(Node<'a>, String)> {
+fn extract_call_callee<'a>(
+    lang: LangId,
+    node: Node<'a>,
+    source: &str,
+) -> Option<(Node<'a>, String)> {
     let kind = node.kind();
     match kind {
         "call_expression" | "call" | "new_expression" => {
@@ -538,8 +666,10 @@ fn rightmost_identifier(node: Node) -> Option<Node> {
 fn query_imports(
     base_cwd: &Path,
     files: &[PathBuf],
+    lang_filter: Option<LangId>,
     symbols: &[String],
     limit: usize,
+    meta: ScanMeta,
 ) -> Result<String, String> {
     let opts = SymbolOptions {
         include_signatures: false,
@@ -553,33 +683,35 @@ fn query_imports(
         .filter(|s| !s.is_empty())
         .collect();
 
-    let mut hits = Vec::new();
-    for file in files {
-        if hits.len() >= limit {
-            break;
-        }
-        let Some(lang) = LangId::from_extension(file) else {
-            continue;
-        };
-        let Ok(source) = std::fs::read_to_string(file) else {
-            continue;
-        };
-        let Ok(outline) = extract_source_symbols(lang, &source, &opts) else {
-            continue;
-        };
+    let per_file = map_files_parallel(files, |file| {
+        let source = std::fs::read_to_string(file).ok()?;
+        let lang = detect_filtered_lang(file, &source, lang_filter)?;
+        let outline = extract_source_symbols(lang, &source, &opts).ok()?;
         let rel = display_relative(base_cwd, file);
+        let mut file_hits = Vec::new();
         for (line, imp) in outline.imports {
             let imp_low = imp.to_ascii_lowercase();
             if filters.is_empty() || filters.iter().any(|f| imp_low.contains(f)) {
-                hits.push(format!("{rel}:L{line} {imp}"));
-                if hits.len() >= limit {
-                    break;
-                }
+                file_hits.push(format!("{rel}:L{line} {imp}"));
             }
+        }
+        if file_hits.is_empty() {
+            None
+        } else {
+            Some(file_hits)
+        }
+    });
+
+    let mut hits = Vec::new();
+    for mut fh in per_file {
+        hits.append(&mut fh);
+        if hits.len() >= limit {
+            hits.truncate(limit);
+            break;
         }
     }
 
-    format_hit_list("AST imports", files.len(), hits, limit)
+    format_hit_list("AST imports", meta, hits, limit)
 }
 
 fn query_sexpr(
@@ -588,37 +720,43 @@ fn query_sexpr(
     explicit_lang: Option<LangId>,
     raw_query: Option<&str>,
     limit: usize,
+    meta: ScanMeta,
 ) -> Result<String, String> {
     let query_str = raw_query
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "mode 'tree_sitter_query' requires non-empty 'query' S-expression".to_string())?;
+        .ok_or_else(|| {
+            "mode 'tree_sitter_query' requires non-empty 'query' S-expression".to_string()
+        })?;
 
     let lang = explicit_lang
-        .or_else(|| files.iter().find_map(|f| LangId::from_extension(f)))
-        .ok_or_else(|| "could not determine target language for 'tree_sitter_query'; pass 'language'".to_string())?;
+        .or_else(|| {
+            files.iter().find_map(|f| {
+                std::fs::read_to_string(f)
+                    .ok()
+                    .and_then(|s| LangId::detect_for_file(f, &s))
+                    .or_else(|| LangId::from_extension(f))
+            })
+        })
+        .ok_or_else(|| {
+            "could not determine target language for 'tree_sitter_query'; pass 'language'"
+                .to_string()
+        })?;
 
     let compiled = Query::new(&lang.ts_language(), query_str)
         .map_err(|e| format!("Tree-sitter query compile error ({}): {e}", lang.as_str()))?;
     let capture_names = compiled.capture_names();
 
-    let mut hits = Vec::new();
-    for file in files {
-        if hits.len() >= limit {
-            break;
+    let per_file = map_files_parallel(files, |file| {
+        let source = std::fs::read_to_string(file).ok()?;
+        if LangId::detect_for_file(file, &source) != Some(lang) {
+            return None;
         }
-        if LangId::from_extension(file) != Some(lang) {
-            continue;
-        }
-        let Ok(source) = std::fs::read_to_string(file) else {
-            continue;
-        };
-        let Ok(tree) = parse_source(lang, &source) else {
-            continue;
-        };
+        let tree = parse_source(lang, &source).ok()?;
         let rel = display_relative(base_cwd, file);
         let mut cursor = QueryCursor::new();
         let mut captures = cursor.captures(&compiled, tree.root_node(), source.as_bytes());
+        let mut file_hits = Vec::new();
         while let Some((mat, cap_idx)) = captures.next() {
             let cap = mat.captures[*cap_idx];
             let cap_name = capture_names
@@ -628,7 +766,7 @@ fn query_sexpr(
             let s = cap.node.start_position();
             let e = cap.node.end_position();
             let text = collapse_single_line(node_text(cap.node, &source), 120);
-            hits.push(format!(
+            file_hits.push(format!(
                 "{rel}:L{}:C{}-L{}:C{} @{cap_name} [{}] {text}",
                 s.row + 1,
                 s.column + 1,
@@ -636,30 +774,57 @@ fn query_sexpr(
                 e.column + 1,
                 cap.node.kind()
             ));
-            if hits.len() >= limit {
+            if file_hits.len() >= limit {
                 break;
             }
+        }
+        if file_hits.is_empty() {
+            None
+        } else {
+            Some(file_hits)
+        }
+    });
+
+    let mut hits = Vec::new();
+    for mut fh in per_file {
+        hits.append(&mut fh);
+        if hits.len() >= limit {
+            hits.truncate(limit);
+            break;
         }
     }
 
     format_hit_list(
         &format!("Tree-sitter query ({})", lang.as_str()),
-        files.len(),
+        meta,
         hits,
         limit,
     )
 }
 
-fn format_hit_list(title: &str, files_scanned: usize, hits: Vec<String>, limit: usize) -> Result<String, String> {
+fn format_hit_list(
+    title: &str,
+    meta: ScanMeta,
+    hits: Vec<String>,
+    limit: usize,
+) -> Result<String, String> {
     let mut out = String::new();
     let capped_note = if hits.len() >= limit {
-        format!(" (capped at {limit})")
+        format!("; results capped at {limit}")
     } else {
         String::new()
     };
+    let scan_note = if meta.truncated {
+        format!(
+            "scanned {} of {} matching files — pass narrower 'paths' or 'language' to cover all",
+            meta.scanned, meta.total_matched
+        )
+    } else {
+        format!("{} file(s) scanned", meta.scanned)
+    };
     let _ = writeln!(
         out,
-        "== {title}: {} match(es) across {files_scanned} file(s){capped_note} ==",
+        "== {title}: {} match(es) ({scan_note}{capped_note}) ==",
         hits.len()
     );
     for h in hits {

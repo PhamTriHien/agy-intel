@@ -51,6 +51,12 @@ async fn batch_search_parallel_walk_lockfile_and_hardened_readonly_git() {
         "[[package]]\nname = \"compute_alpha_lock_hidden\"\n",
     )
     .unwrap();
+    std::fs::write(dir.path().join(".gitignore"), "ignored_secret.log\n").unwrap();
+    std::fs::write(
+        dir.path().join("ignored_secret.log"),
+        "TOKEN_HIDDEN_BY_GITIGNORE=1\n",
+    )
+    .unwrap();
 
     run_git_init_fixture(dir.path());
     let cwd = dir.path().to_string_lossy().to_string();
@@ -61,7 +67,9 @@ async fn batch_search_parallel_walk_lockfile_and_hardened_readonly_git() {
             { "type": "text", "pattern": "compute_alpha" },
             { "type": "regex", "pattern": "compute(Alpha|Beta)", "caseSensitive": true },
             { "type": "glob", "pattern": "*.rs|*.ts" },
-            { "type": "fuzzy", "pattern": "betats" }
+            { "type": "fuzzy", "pattern": "betats" },
+            { "type": "text", "pattern": "TOKEN_HIDDEN_BY_GITIGNORE" },
+            { "type": "text", "pattern": "TOKEN_HIDDEN_BY_GITIGNORE", "includeIgnored": true }
         ]
     }))
     .await
@@ -82,6 +90,14 @@ async fn batch_search_parallel_walk_lockfile_and_hardened_readonly_git() {
     assert!(
         out.contains("src/beta.ts"),
         "expected glob/fuzzy match in:\n{out}"
+    );
+    assert!(
+        out.contains("## Query 5 [text] TOKEN_HIDDEN_BY_GITIGNORE\n  (no matches)"),
+        "expected .gitignore respected by default in:\n{out}"
+    );
+    assert!(
+        out.contains("## Query 6 [text] TOKEN_HIDDEN_BY_GITIGNORE\n  ignored_secret.log:L1"),
+        "expected includeIgnored=true to find ignored_secret.log in:\n{out}"
     );
 
     // Explicit path override searches Cargo.lock when asked
@@ -480,6 +496,10 @@ fn native_session_start_hook_outputs_valid_inject_steps_fast() {
 
     assert!(msg.contains("[agy-intel startup snapshot]"), "got:\n{msg}");
     assert!(msg.contains("Cargo.toml"), "expected Cargo.toml in:\n{msg}");
+    assert!(
+        msg.contains("Live LSP ready: rust (rust-analyzer)"),
+        "expected Live LSP readiness hint in:\n{msg}"
+    );
     assert!(
         msg.len() <= 1500,
         "snapshot exceeded 1500B: {}",

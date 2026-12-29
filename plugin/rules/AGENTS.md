@@ -7,8 +7,8 @@ Built-in `read_file` is locally allowlisted (`~7ms`, `46 KB / 800 lines`, `0` cl
 | Read `1–2` known-small files (`<=800` lines) or `4–8` known line ranges | Built-in `read_file` (parallel; zero cloud review) |
 | Unknown-length / `>800`-line files or `>=2` code structure & syntax checks | `ast_symbols` (Tree-sitter AST across 1–40 files: `rust`, `typescript`, `tsx`, `javascript`, `python`, `java`, `c`, `cpp`, `go`, `dart`) |
 | Read exact AST symbol bodies (`path::sym,Type.m`) or tight multi-file slices (`path:s-e`) | `read_slices` (up to 30 slices/call) |
-| `>=2` literal/regex/glob/fuzzy/read-only `git` queries across files or repos | `batch_search` (in-process Rust ripgrep, 1–20 queries/call) |
-| Structural `definitions`, comment/string-free `references`, `calls` (`caller -> callee`), `imports`, or S-expr | `ast_query` |
+| `>=2` literal/regex/glob/fuzzy/read-only `git` queries across files or repos | `batch_search` (in-process Rust ripgrep, 1–20 queries/call; `includeIgnored: true` to include `.gitignore`'d files) |
+| Structural `definitions`, comment/string-free `references`, `calls` (`caller -> callee`), `imports`, or S-expr | `ast_query` (multi-threaded AST scan up to 4,000 files; auto-detects C++ `.h` headers) |
 | Compiler-backed types (`hover`), `definition`, `references`, `diagnostics`, call hierarchy, `rename_preview` | `lsp_query` (1–15 parallel ops/call; 1-based `line` + `symbol` auto-resolves UTF-16 columns; idle LSPs auto-reap) |
 | Single-file edit without `verify`, OR large file creations / edits `>8 KB` | Built-in `edit_file` / `write_file` |
 | `>=2`-file atomic edits (compact `<=8 KB`), OR edit + inline `verify` | `apply_edits` (pass `edits` as compact JSON array string; auto-syncs warm LSPs; `bestEffort: true` for `>=3` files) |

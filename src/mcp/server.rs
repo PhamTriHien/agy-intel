@@ -3,6 +3,8 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncWrite};
+use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinSet;
 
 use crate::ast::languages::LangId;
 use crate::ast::query::{run_ast_query, AstQueryMode, AstQueryParams};
@@ -19,7 +21,9 @@ use crate::util::paths::{resolve_cwd, resolve_path};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const MAX_CONCURRENT_MCP_REQUESTS: usize = 12;
 
+#[derive(Clone)]
 pub struct McpServer {
     pub lsp_pool: Arc<LspPool>,
 }
@@ -37,12 +41,18 @@ impl McpServer {
         }
     }
 
-    pub async fn serve_stdio<R, W>(&self, mut reader: R, mut writer: W) -> Result<(), String>
+    pub async fn serve_stdio<R, W>(&self, mut reader: R, writer: W) -> Result<(), String>
     where
         R: AsyncBufRead + Unpin,
-        W: AsyncWrite + Unpin,
+        W: AsyncWrite + Unpin + Send + 'static,
     {
+        let writer = Arc::new(Mutex::new(writer));
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_MCP_REQUESTS));
+        let mut join_set: JoinSet<()> = JoinSet::new();
+
         loop {
+            while join_set.try_join_next().is_some() {}
+
             let next = match read_mcp_message(&mut reader).await {
                 Ok(Some(pair)) => pair,
                 Ok(None) => break,
@@ -55,8 +65,9 @@ impl McpServer {
                             "message": parse_err
                         }
                     });
+                    let mut w = writer.lock().await;
                     let _ = write_mcp_message(
-                        &mut writer,
+                        &mut *w,
                         &err_resp,
                         crate::mcp::protocol::FramingMode::Newline,
                     )
@@ -66,11 +77,34 @@ impl McpServer {
             };
 
             let (msg, framing) = next;
-            if let Some(reply) = self.handle_message(msg).await {
-                write_mcp_message(&mut writer, &reply, framing).await?;
+            let is_init = msg
+                .get("method")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m == "initialize");
+
+            if is_init {
+                if let Some(reply) = self.handle_message(msg).await {
+                    let mut w = writer.lock().await;
+                    write_mcp_message(&mut *w, &reply, framing).await?;
+                }
+                continue;
             }
+
+            let server = self.clone();
+            let writer_clone = Arc::clone(&writer);
+            let sem_clone = Arc::clone(&sem);
+            join_set.spawn(async move {
+                let Ok(_permit) = sem_clone.acquire().await else {
+                    return;
+                };
+                if let Some(reply) = server.handle_message(msg).await {
+                    let mut w = writer_clone.lock().await;
+                    let _ = write_mcp_message(&mut *w, &reply, framing).await;
+                }
+            });
         }
 
+        while join_set.join_next().await.is_some() {}
         self.lsp_pool.shutdown_all().await;
         Ok(())
     }
@@ -168,7 +202,11 @@ impl McpServer {
                 Ok((enforce_budget(raw, max_chars, "batch_search"), is_err))
             }
             "read_slices" => {
-                let (raw, is_err) = match execute_read_slices(args) {
+                let owned = args.clone();
+                let res = tokio::task::spawn_blocking(move || execute_read_slices(&owned))
+                    .await
+                    .map_err(|e| format!("read_slices worker failed: {e}"))?;
+                let (raw, is_err) = match res {
                     Ok(s) => (s, false),
                     Err(e) => (format!("read_slices error: {e}"), true),
                 };
@@ -190,14 +228,22 @@ impl McpServer {
                 Ok((enforce_budget(raw, max_chars, "run_checks"), is_err))
             }
             "ast_symbols" => {
-                let (raw, is_err) = match execute_ast_symbols(args) {
+                let owned = args.clone();
+                let res = tokio::task::spawn_blocking(move || execute_ast_symbols(&owned))
+                    .await
+                    .map_err(|e| format!("ast_symbols worker failed: {e}"))?;
+                let (raw, is_err) = match res {
                     Ok(s) => (s, false),
                     Err(e) => (format!("ast_symbols error: {e}"), true),
                 };
                 Ok((enforce_budget(raw, max_chars, "ast_symbols"), is_err))
             }
             "ast_query" => {
-                let (raw, is_err) = match execute_ast_query(args) {
+                let owned = args.clone();
+                let res = tokio::task::spawn_blocking(move || execute_ast_query(&owned))
+                    .await
+                    .map_err(|e| format!("ast_query worker failed: {e}"))?;
+                let (raw, is_err) = match res {
                     Ok(s) => (s, false),
                     Err(e) => (format!("ast_query error: {e}"), true),
                 };
@@ -507,7 +553,11 @@ pub fn tool_definitions() -> Vec<Value> {
                                 },
                                 "caseSensitive": { "type": "boolean" },
                                 "contextLines": { "type": "integer", "minimum": 0, "maximum": 10 },
-                                "maxResults": { "type": "integer", "minimum": 1, "maximum": 200 }
+                                "maxResults": { "type": "integer", "minimum": 1, "maximum": 200 },
+                                "includeIgnored": {
+                                    "type": "boolean",
+                                    "description": "If true, also search files ignored by .gitignore (still skips .git and heavy build dirs unless targeted via path)."
+                                }
                             },
                             "required": ["type", "pattern"]
                         }

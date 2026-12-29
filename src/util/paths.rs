@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
 
 use ignore::WalkBuilder;
 use lsp_types::Uri;
@@ -23,6 +24,28 @@ const SKIPPED_DIRS: &[&str] = &[
     ".venv",
     "venv",
 ];
+
+#[derive(Debug, Clone)]
+pub struct CollectedSourceFiles {
+    pub files: Vec<PathBuf>,
+    pub total_matched: usize,
+    pub truncated: bool,
+}
+
+struct ThreadPathBuffer {
+    local: Vec<PathBuf>,
+    shared: Arc<Mutex<Vec<PathBuf>>>,
+}
+
+impl Drop for ThreadPathBuffer {
+    fn drop(&mut self) {
+        if !self.local.is_empty() {
+            if let Ok(mut guard) = self.shared.lock() {
+                guard.append(&mut self.local);
+            }
+        }
+    }
+}
 
 pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
@@ -162,7 +185,7 @@ pub fn collect_source_files(
     paths: Option<&[String]>,
     lang_filter: Option<LangId>,
     max_files: usize,
-) -> Result<Vec<PathBuf>, String> {
+) -> Result<CollectedSourceFiles, String> {
     let mut targets = Vec::new();
     if let Some(raw_list) = paths {
         if !raw_list.is_empty() {
@@ -194,20 +217,24 @@ pub fn collect_source_files(
         targets.push(normalize_existing_path(base_cwd));
     }
 
-    let mut collected = Vec::new();
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 6))
+        .unwrap_or(4);
+    let shared: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+
     for target in targets {
-        if collected.len() >= max_files {
-            break;
-        }
         if target.is_file() {
             if matches_language(&target, lang_filter) && within_size_limit(&target) {
-                collected.push(target);
+                if let Ok(mut guard) = shared.lock() {
+                    guard.push(target);
+                }
             }
             continue;
         }
 
         let mut builder = WalkBuilder::new(&target);
         builder
+            .threads(threads)
             .hidden(false)
             .git_ignore(true)
             .git_global(false)
@@ -225,23 +252,44 @@ pub fn collect_source_files(
                 true
             });
 
-        for entry in builder.build().flatten() {
-            if collected.len() >= max_files {
-                break;
-            }
-            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                continue;
-            }
-            let file_path = entry.path();
-            if matches_language(file_path, lang_filter) {
-                collected.push(strip_verbatim_prefix(file_path));
-            }
-        }
+        builder.build_parallel().run(|| {
+            let mut buf = ThreadPathBuffer {
+                local: Vec::with_capacity(64),
+                shared: Arc::clone(&shared),
+            };
+            Box::new(move |res| {
+                if let Ok(entry) = res {
+                    if entry.file_type().is_some_and(|ft| ft.is_file()) {
+                        let file_path = entry.path();
+                        if matches_language(file_path, lang_filter) {
+                            buf.local.push(strip_verbatim_prefix(file_path));
+                        }
+                    }
+                }
+                ignore::WalkState::Continue
+            })
+        });
     }
+
+    let mut collected = match Arc::try_unwrap(shared) {
+        Ok(m) => m.into_inner().unwrap_or_default(),
+        Err(arc) => arc.lock().map(|g| g.clone()).unwrap_or_default(),
+    };
 
     collected.sort();
     collected.dedup();
-    Ok(collected)
+
+    let total_matched = collected.len();
+    let truncated = total_matched > max_files;
+    if truncated {
+        collected.truncate(max_files);
+    }
+
+    Ok(CollectedSourceFiles {
+        files: collected,
+        total_matched,
+        truncated,
+    })
 }
 
 fn matches_language(path: &Path, filter: Option<LangId>) -> bool {
@@ -249,7 +297,17 @@ fn matches_language(path: &Path, filter: Option<LangId>) -> bool {
         return false;
     };
     match filter {
-        Some(expected) => detected == expected,
+        Some(expected) => {
+            if detected == expected {
+                return true;
+            }
+            expected == LangId::Cpp
+                && detected == LangId::C
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("h"))
+        }
         None => true,
     }
 }

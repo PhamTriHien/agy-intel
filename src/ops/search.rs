@@ -89,7 +89,12 @@ pub struct SearchQuery {
     pub context_lines: Option<usize>,
     #[serde(rename = "maxResults")]
     pub max_results: Option<usize>,
+    #[serde(rename = "includeIgnored")]
+    pub include_ignored: Option<bool>,
 }
+
+type WalkCacheKey = (PathBuf, bool);
+type WalkCacheMap = HashMap<WalkCacheKey, Arc<Vec<PathBuf>>>;
 
 pub async fn execute_batch_search(args: &Value) -> Result<String, String> {
     let cwd = args.get("cwd").and_then(Value::as_str);
@@ -113,7 +118,7 @@ pub async fn execute_batch_search(args: &Value) -> Result<String, String> {
         return Err("'queries' accepts at most 20 queries per call".to_string());
     }
 
-    let mut unique_walk_roots: HashSet<PathBuf> = HashSet::new();
+    let mut unique_walk_roots: HashSet<WalkCacheKey> = HashSet::new();
     for q in &queries {
         if q.query_type.trim().eq_ignore_ascii_case("git") {
             continue;
@@ -128,22 +133,23 @@ pub async fn execute_batch_search(args: &Value) -> Result<String, String> {
             _ => base_cwd.clone(),
         };
         if candidate_root.is_dir() && !is_drive_or_fs_root(&candidate_root) {
-            unique_walk_roots.insert(normalize_existing_path(&candidate_root));
+            let inc_ign = q.include_ignored.unwrap_or(false);
+            unique_walk_roots.insert((normalize_existing_path(&candidate_root), inc_ign));
         }
     }
 
     let mut walk_handles = Vec::with_capacity(unique_walk_roots.len());
-    for root in unique_walk_roots {
+    for (root, inc_ign) in unique_walk_roots {
         walk_handles.push(tokio::task::spawn_blocking(move || {
-            let files = walk_directory_parallel(&root);
-            (root, Arc::new(files))
+            let files = walk_directory_parallel(&root, inc_ign);
+            ((root, inc_ign), Arc::new(files))
         }));
     }
 
-    let mut walk_cache_map: HashMap<PathBuf, Arc<Vec<PathBuf>>> = HashMap::new();
+    let mut walk_cache_map: WalkCacheMap = HashMap::new();
     for wh in walk_handles {
-        if let Ok((root, files)) = wh.await {
-            walk_cache_map.insert(root, files);
+        if let Ok((key, files)) = wh.await {
+            walk_cache_map.insert(key, files);
         }
     }
     let walk_cache = Arc::new(walk_cache_map);
@@ -177,7 +183,7 @@ async fn run_single_query(
     index: usize,
     base_cwd: &Path,
     q: SearchQuery,
-    walk_cache: Arc<HashMap<PathBuf, Arc<Vec<PathBuf>>>>,
+    walk_cache: Arc<WalkCacheMap>,
 ) -> String {
     let qtype = q.query_type.trim().to_ascii_lowercase();
     let header = format!("## Query {index} [{qtype}] {}", q.pattern.trim());
@@ -211,8 +217,11 @@ async fn run_single_query(
         );
     }
 
+    let inc_ign = q.include_ignored.unwrap_or(false);
     let prewalked = if target_root.is_dir() {
-        walk_cache.get(&normalize_existing_path(&target_root)).cloned()
+        walk_cache
+            .get(&(normalize_existing_path(&target_root), inc_ign))
+            .cloned()
     } else {
         None
     };
@@ -284,6 +293,7 @@ fn run_grep_query(
     let files = filter_candidate_files(
         target_root,
         prewalked,
+        q.include_ignored.unwrap_or(false),
         glob_filter.as_ref(),
         q.file_type.as_deref(),
         !explicit_file_or_glob,
@@ -407,7 +417,14 @@ fn run_glob_query(
         .unwrap_or(DEFAULT_MAX_RESULTS)
         .clamp(1, MAX_RESULTS_CAP);
     let matcher = compile_glob(&q.pattern, true)?;
-    let files = filter_candidate_files(target_root, prewalked, None, q.file_type.as_deref(), false);
+    let files = filter_candidate_files(
+        target_root,
+        prewalked,
+        q.include_ignored.unwrap_or(false),
+        None,
+        q.file_type.as_deref(),
+        false,
+    );
 
     let sort_mtime = q
         .sort_by
@@ -473,7 +490,14 @@ fn run_fuzzy_query(
         .max_results
         .unwrap_or(DEFAULT_MAX_RESULTS)
         .clamp(1, MAX_RESULTS_CAP);
-    let files = filter_candidate_files(target_root, prewalked, None, q.file_type.as_deref(), false);
+    let files = filter_candidate_files(
+        target_root,
+        prewalked,
+        q.include_ignored.unwrap_or(false),
+        None,
+        q.file_type.as_deref(),
+        false,
+    );
 
     let mut scored: Vec<(i32, String)> = Vec::new();
     for file in files {
@@ -563,7 +587,7 @@ impl Drop for ThreadFileBuffer {
     }
 }
 
-fn walk_directory_parallel(target_root: &Path) -> Vec<PathBuf> {
+fn walk_directory_parallel(target_root: &Path, include_ignored: bool) -> Vec<PathBuf> {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 6))
         .unwrap_or(4);
@@ -571,9 +595,9 @@ fn walk_directory_parallel(target_root: &Path) -> Vec<PathBuf> {
     builder
         .threads(threads)
         .hidden(false)
-        .git_ignore(true)
+        .git_ignore(!include_ignored)
         .git_global(false)
-        .git_exclude(true)
+        .git_exclude(!include_ignored)
         .max_filesize(Some(MAX_SEARCH_FILE_BYTES))
         .filter_entry(|entry| {
             if entry.depth() == 0 {
@@ -614,6 +638,7 @@ fn walk_directory_parallel(target_root: &Path) -> Vec<PathBuf> {
 fn filter_candidate_files(
     target_root: &Path,
     prewalked: Option<&[PathBuf]>,
+    include_ignored: bool,
     glob_filter: Option<&GlobMatcher>,
     file_type: Option<&str>,
     skip_noisy_bundles: bool,
@@ -626,7 +651,7 @@ fn filter_candidate_files(
     let candidates: &[PathBuf] = match prewalked {
         Some(slice) => slice,
         None => {
-            owned_walk = walk_directory_parallel(target_root);
+            owned_walk = walk_directory_parallel(target_root, include_ignored);
             &owned_walk
         }
     };
