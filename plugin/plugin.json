@@ -1,0 +1,12 @@
+{
+  "name": "agy-intel",
+  "displayName": "agy-intel",
+  "version": "0.1.0",
+  "description": "Native Rust Tree-sitter AST and live LSP semantic bridge for Antigravity, complementing agy-fast with accurate symbol trees, structural queries, and compiler-backed definitions/references/diagnostics.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Extract accurate Tree-sitter AST symbol trees and check syntax errors across these files",
+    "Find all AST callers and non-comment references for this function across the project",
+    "Query the live LSP server for type info, definitions, references, and compiler diagnostics"
+  ]
+}

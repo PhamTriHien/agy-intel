@@ -1,0 +1,661 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use lsp_types::{Diagnostic, PublishDiagnosticsParams, Uri};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin};
+use tokio::sync::{oneshot, Mutex, Notify};
+
+use crate::ast::languages::LangId;
+use crate::lsp::registry::{LspFamily, ResolvedLspCommand};
+use crate::util::paths::{lsp_uri_to_path, normalize_existing_path, path_to_lsp_uri};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const MAX_LSP_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const MAX_STDERR_LINES: usize = 20;
+
+#[derive(Debug, Clone)]
+struct OpenedDoc {
+    version: i32,
+    mtime: Option<SystemTime>,
+    content_hash: u64,
+}
+
+struct SharedState {
+    pending: Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
+    diagnostics: Mutex<HashMap<String, (u64, Vec<Diagnostic>)>>,
+    diag_seq: AtomicI64,
+    diag_notify: Notify,
+    active_progress: Mutex<HashSet<String>>,
+    progress_notify: Notify,
+    stderr_tail: Mutex<VecDeque<String>>,
+    exited: AtomicBool,
+}
+
+pub struct LspClient {
+    pub family: LspFamily,
+    pub root_dir: PathBuf,
+    pub root_uri: Uri,
+    pub started_at: Instant,
+    pub server_version: String,
+    writer: Arc<Mutex<ChildStdin>>,
+    child: Mutex<Child>,
+    state: Arc<SharedState>,
+    open_docs: Mutex<HashMap<String, OpenedDoc>>,
+    next_id: AtomicI64,
+    capabilities: Value,
+}
+
+impl LspClient {
+    pub async fn spawn_and_initialize(
+        family: LspFamily,
+        cmd_spec: &ResolvedLspCommand,
+        root_dir: PathBuf,
+        init_timeout: Duration,
+    ) -> Result<Arc<Self>, String> {
+        let clean_root = normalize_existing_path(&root_dir);
+        let root_uri = path_to_lsp_uri(&clean_root)?;
+
+        let mut cmd = tokio::process::Command::new(&cmd_spec.program);
+        cmd.args(&cmd_spec.args)
+            .current_dir(&clean_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "failed to spawn LSP server '{}': {e}",
+                cmd_spec.program.display()
+            )
+        })?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "failed to capture LSP stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "failed to capture LSP stdout".to_string())?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| "failed to capture LSP stderr".to_string())?;
+
+        let writer = Arc::new(Mutex::new(stdin));
+        let state = Arc::new(SharedState {
+            pending: Mutex::new(HashMap::new()),
+            diagnostics: Mutex::new(HashMap::new()),
+            diag_seq: AtomicI64::new(0),
+            diag_notify: Notify::new(),
+            active_progress: Mutex::new(HashSet::new()),
+            progress_notify: Notify::new(),
+            stderr_tail: Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)),
+            exited: AtomicBool::new(false),
+        });
+
+        let root_name = clean_root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("workspace")
+            .to_string();
+
+        spawn_stderr_reader(stderr, Arc::clone(&state));
+        spawn_stdout_reader(
+            stdout,
+            Arc::clone(&writer),
+            Arc::clone(&state),
+            root_uri.as_str().to_string(),
+            root_name.clone(),
+        );
+
+        let mut temp_client = Self {
+            family,
+            root_dir: clean_root,
+            root_uri: root_uri.clone(),
+            started_at: Instant::now(),
+            server_version: cmd_spec.version_line.clone(),
+            writer,
+            child: Mutex::new(child),
+            state,
+            open_docs: Mutex::new(HashMap::new()),
+            next_id: AtomicI64::new(1),
+            capabilities: Value::Null,
+        };
+
+        let init_params = json!({
+            "processId": std::process::id(),
+            "clientInfo": {
+                "name": "agy-intel",
+                "version": env!("CARGO_PKG_VERSION")
+            },
+            "rootUri": root_uri.as_str(),
+            "workspaceFolders": [
+                {
+                    "uri": root_uri.as_str(),
+                    "name": root_name
+                }
+            ],
+            "capabilities": {
+                "window": {
+                    "workDoneProgress": true
+                },
+                "workspace": {
+                    "workspaceFolders": true,
+                    "configuration": true,
+                    "symbol": {}
+                },
+                "textDocument": {
+                    "synchronization": {
+                        "dynamicRegistration": false,
+                        "willSave": false,
+                        "didSave": true
+                    },
+                    "definition": { "linkSupport": true },
+                    "typeDefinition": { "linkSupport": true },
+                    "implementation": { "linkSupport": true },
+                    "references": {},
+                    "hover": { "contentFormat": ["markdown", "plaintext"] },
+                    "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
+                    "callHierarchy": { "dynamicRegistration": false },
+                    "publishDiagnostics": { "relatedInformation": true },
+                    "diagnostic": { "dynamicRegistration": false }
+                }
+            }
+        });
+
+        let init_result = temp_client
+            .request("initialize", init_params, init_timeout)
+            .await?;
+        temp_client.capabilities = init_result
+            .get("capabilities")
+            .cloned()
+            .unwrap_or(Value::Null);
+        temp_client.notify("initialized", json!({})).await?;
+
+        Ok(Arc::new(temp_client))
+    }
+
+    pub fn is_alive(&self) -> bool {
+        !self.state.exited.load(Ordering::Acquire)
+    }
+
+    pub async fn cached_diag_file_count(&self) -> usize {
+        self.state.diagnostics.lock().await.len()
+    }
+
+    pub async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        if !self.is_alive() {
+            return Err(self.dead_server_error(method).await);
+        }
+        let id_num = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id_key = id_num.to_string();
+        let (tx, rx) = oneshot::channel();
+        self.state.pending.lock().await.insert(id_key.clone(), tx);
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id_num,
+            "method": method,
+            "params": params
+        });
+
+        if let Err(err) = write_lsp_frame(&self.writer, &payload).await {
+            self.state.pending.lock().await.remove(&id_key);
+            return Err(err);
+        }
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(self.dead_server_error(method).await),
+            Err(_) => {
+                self.state.pending.lock().await.remove(&id_key);
+                let _ = self
+                    .notify("$/cancelRequest", json!({ "id": id_num }))
+                    .await;
+                Err(format!(
+                    "LSP request '{method}' timed out after {}s",
+                    timeout.as_secs()
+                ))
+            }
+        }
+    }
+
+    pub async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params
+        });
+        write_lsp_frame(&self.writer, &payload).await
+    }
+
+    pub async fn sync_document(&self, path: &Path, lang: LangId) -> Result<(Uri, String), String> {
+        let clean = normalize_existing_path(path);
+        let uri = path_to_lsp_uri(&clean)?;
+        let key = normalized_path_key(&clean);
+
+        let bytes = tokio::fs::read(&clean)
+            .await
+            .map_err(|e| format!("failed to read '{}': {e}", clean.display()))?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| format!("non-UTF-8 file '{}'", clean.display()))?;
+        let mtime = tokio::fs::metadata(&clean)
+            .await
+            .ok()
+            .and_then(|m| m.modified().ok());
+        let hash = hash_str(&text);
+
+        let mut docs = self.open_docs.lock().await;
+        if let Some(entry) = docs.get_mut(&key) {
+            if entry.content_hash != hash || entry.mtime != mtime {
+                entry.version += 1;
+                entry.mtime = mtime;
+                entry.content_hash = hash;
+                let version = entry.version;
+                drop(docs);
+                self.notify(
+                    "textDocument/didChange",
+                    json!({
+                        "textDocument": {
+                            "uri": uri.as_str(),
+                            "version": version
+                        },
+                        "contentChanges": [
+                            { "text": text }
+                        ]
+                    }),
+                )
+                .await?;
+            }
+        } else {
+            docs.insert(
+                key,
+                OpenedDoc {
+                    version: 1,
+                    mtime,
+                    content_hash: hash,
+                },
+            );
+            drop(docs);
+            self.notify(
+                "textDocument/didOpen",
+                json!({
+                    "textDocument": {
+                        "uri": uri.as_str(),
+                        "languageId": lang.lsp_language_id(),
+                        "version": 1,
+                        "text": text
+                    }
+                }),
+            )
+            .await?;
+        }
+
+        Ok((uri, text))
+    }
+
+    pub async fn wait_for_indexing(&self, max_wait: Duration) {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            let notified = self.state.progress_notify.notified();
+            {
+                let active = self.state.active_progress.lock().await;
+                if active.is_empty() {
+                    return;
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let remaining = deadline - now;
+            if tokio::time::timeout(remaining.min(Duration::from_millis(500)), notified)
+                .await
+                .is_err()
+                && Instant::now() >= deadline
+            {
+                return;
+            }
+        }
+    }
+
+    pub async fn fetch_file_diagnostics(
+        &self,
+        path: &Path,
+        lang: LangId,
+        timeout: Duration,
+    ) -> Result<Vec<Diagnostic>, String> {
+        let clean = normalize_existing_path(path);
+        let key = normalized_path_key(&clean);
+        let seq_before = self.state.diag_seq.load(Ordering::Acquire) as u64;
+        let (uri, _) = self.sync_document(&clean, lang).await?;
+
+        if self.capabilities.get("diagnosticProvider").is_some() {
+            let pull_res = self
+                .request(
+                    "textDocument/diagnostic",
+                    json!({
+                        "textDocument": { "uri": uri.as_str() }
+                    }),
+                    timeout,
+                )
+                .await;
+            if let Ok(val) = pull_res {
+                if let Some(items) = val.get("items") {
+                    if let Ok(parsed) = serde_json::from_value::<Vec<Diagnostic>>(items.clone()) {
+                        return Ok(parsed);
+                    }
+                }
+            }
+        }
+
+        let wait_cap = timeout.min(Duration::from_secs(6));
+        let deadline = Instant::now() + wait_cap;
+        loop {
+            let notified = self.state.diag_notify.notified();
+            {
+                let map = self.state.diagnostics.lock().await;
+                if let Some((seq, diags)) = map.get(&key) {
+                    if *seq > seq_before || self.started_at.elapsed() > Duration::from_secs(2) {
+                        return Ok(diags.clone());
+                    }
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let _ = tokio::time::timeout(deadline - now, notified).await;
+        }
+
+        let map = self.state.diagnostics.lock().await;
+        Ok(map
+            .get(&key)
+            .map(|(_, d)| d.clone())
+            .unwrap_or_default())
+    }
+
+    pub async fn shutdown(&self) {
+        if self.is_alive() {
+            let _ = self
+                .request("shutdown", Value::Null, Duration::from_secs(2))
+                .await;
+            let _ = self.notify("exit", Value::Null).await;
+        }
+        self.state.exited.store(true, Ordering::Release);
+        let mut child = self.child.lock().await;
+        let _ = child.kill().await;
+    }
+
+    async fn dead_server_error(&self, method: &str) -> String {
+        let tail: Vec<String> = self.state.stderr_tail.lock().await.iter().cloned().collect();
+        if tail.is_empty() {
+            format!(
+                "LSP server ({}) exited before completing '{method}'",
+                self.family.as_str()
+            )
+        } else {
+            format!(
+                "LSP server ({}) exited during '{method}': {}",
+                self.family.as_str(),
+                tail.join(" | ")
+            )
+        }
+    }
+}
+
+pub fn normalized_path_key(path: &Path) -> String {
+    let clean = normalize_existing_path(path);
+    let s = clean.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    {
+        s.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s
+    }
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut hasher);
+    hasher.finish()
+}
+
+async fn write_lsp_frame(writer: &Arc<Mutex<ChildStdin>>, msg: &Value) -> Result<(), String> {
+    let body = serde_json::to_vec(msg).map_err(|e| format!("LSP serialize failed: {e}"))?;
+    let header = format!("Content-Length: {}\r\n\r\n", body.len());
+    let mut stdin = writer.lock().await;
+    stdin
+        .write_all(header.as_bytes())
+        .await
+        .map_err(|e| format!("LSP stdin write failed: {e}"))?;
+    stdin
+        .write_all(&body)
+        .await
+        .map_err(|e| format!("LSP stdin body write failed: {e}"))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| format!("LSP stdin flush failed: {e}"))?;
+    Ok(())
+}
+
+fn spawn_stderr_reader(stderr: tokio::process::ChildStderr, state: Arc<SharedState>) {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut buf = state.stderr_tail.lock().await;
+            if buf.len() >= MAX_STDERR_LINES {
+                buf.pop_front();
+            }
+            buf.push_back(trimmed.chars().take(160).collect());
+        }
+    });
+}
+
+fn spawn_stdout_reader(
+    stdout: tokio::process::ChildStdout,
+    writer: Arc<Mutex<ChildStdin>>,
+    state: Arc<SharedState>,
+    root_uri: String,
+    root_name: String,
+) {
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stdout);
+        let mut line_buf = String::new();
+
+        loop {
+            let mut content_len: Option<usize> = None;
+            loop {
+                line_buf.clear();
+                match reader.read_line(&mut line_buf).await {
+                    Ok(0) | Err(_) => {
+                        mark_exited(&state).await;
+                        return;
+                    }
+                    Ok(_) => {}
+                }
+                let trimmed = line_buf.trim();
+                if trimmed.is_empty() {
+                    if content_len.is_some() {
+                        break;
+                    }
+                    continue;
+                }
+                if let Some(rest) = trimmed
+                    .to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                {
+                    if let Ok(n) = rest.trim().parse::<usize>() {
+                        content_len = Some(n);
+                    }
+                }
+            }
+
+            let Some(len) = content_len else {
+                continue;
+            };
+            if len > MAX_LSP_FRAME_BYTES {
+                mark_exited(&state).await;
+                return;
+            }
+
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                mark_exited(&state).await;
+                return;
+            }
+
+            let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+                continue;
+            };
+
+            handle_incoming_message(msg, &writer, &state, &root_uri, &root_name).await;
+        }
+    });
+}
+
+async fn mark_exited(state: &SharedState) {
+    state.exited.store(true, Ordering::Release);
+    let mut pending = state.pending.lock().await;
+    for (_, tx) in pending.drain() {
+        let _ = tx.send(Err("LSP server stream closed".to_string()));
+    }
+    state.diag_notify.notify_waiters();
+    state.progress_notify.notify_waiters();
+}
+
+async fn handle_incoming_message(
+    msg: Value,
+    writer: &Arc<Mutex<ChildStdin>>,
+    state: &Arc<SharedState>,
+    root_uri: &str,
+    root_name: &str,
+) {
+    let has_id = msg.get("id").is_some() && !msg["id"].is_null();
+    let method = msg.get("method").and_then(Value::as_str);
+
+    if has_id && method.is_some() {
+        let req_id = msg["id"].clone();
+        let m = method.unwrap_or("");
+        let result = match m {
+            "workspace/configuration" => {
+                let count = msg
+                    .pointer("/params/items")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(1);
+                Value::Array(vec![Value::Null; count])
+            }
+            "workspace/workspaceFolders" => json!([
+                { "uri": root_uri, "name": root_name }
+            ]),
+            _ => Value::Null,
+        };
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": result
+        });
+        let _ = write_lsp_frame(writer, &reply).await;
+        return;
+    }
+
+    if has_id {
+        let id_key = value_id_to_key(&msg["id"]);
+        if let Some(tx) = state.pending.lock().await.remove(&id_key) {
+            if let Some(err_obj) = msg.get("error") {
+                let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-1);
+                let emsg = err_obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("LSP error");
+                let _ = tx.send(Err(format!("LSP error ({code}): {emsg}")));
+            } else {
+                let result = msg.get("result").cloned().unwrap_or(Value::Null);
+                let _ = tx.send(Ok(result));
+            }
+        }
+        return;
+    }
+
+    if let Some(m) = method {
+        match m {
+            "textDocument/publishDiagnostics" => {
+                if let Some(params_val) = msg.get("params") {
+                    if let Ok(parsed) =
+                        serde_json::from_value::<PublishDiagnosticsParams>(params_val.clone())
+                    {
+                        let key = lsp_uri_to_path(&parsed.uri)
+                            .map(|p| normalized_path_key(&p))
+                            .unwrap_or_else(|| parsed.uri.as_str().to_ascii_lowercase());
+                        let seq = (state.diag_seq.fetch_add(1, Ordering::AcqRel) + 1) as u64;
+                        state
+                            .diagnostics
+                            .lock()
+                            .await
+                            .insert(key, (seq, parsed.diagnostics));
+                        state.diag_notify.notify_waiters();
+                    }
+                }
+            }
+            "$/progress" => {
+                if let Some(params) = msg.get("params") {
+                    let token = params
+                        .get("token")
+                        .map(value_id_to_key)
+                        .unwrap_or_default();
+                    let kind = params
+                        .pointer("/value/kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !token.is_empty() {
+                        let mut active = state.active_progress.lock().await;
+                        if kind == "begin" {
+                            active.insert(token);
+                        } else if kind == "end" {
+                            active.remove(&token);
+                            if active.is_empty() {
+                                drop(active);
+                                state.progress_notify.notify_waiters();
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn value_id_to_key(v: &Value) -> String {
+    match v {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
