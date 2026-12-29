@@ -1,6 +1,8 @@
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use globset::{GlobBuilder, GlobMatcher};
@@ -111,11 +113,47 @@ pub async fn execute_batch_search(args: &Value) -> Result<String, String> {
         return Err("'queries' accepts at most 20 queries per call".to_string());
     }
 
+    let mut unique_walk_roots: HashSet<PathBuf> = HashSet::new();
+    for q in &queries {
+        if q.query_type.trim().eq_ignore_ascii_case("git") {
+            continue;
+        }
+        let candidate_root = match q.path.as_deref() {
+            Some(p) if !p.trim().is_empty() => {
+                match resolve_path(Some(&base_cwd.to_string_lossy()), p) {
+                    Ok(r) if r.exists() => r,
+                    _ => continue,
+                }
+            }
+            _ => base_cwd.clone(),
+        };
+        if candidate_root.is_dir() && !is_drive_or_fs_root(&candidate_root) {
+            unique_walk_roots.insert(normalize_existing_path(&candidate_root));
+        }
+    }
+
+    let mut walk_handles = Vec::with_capacity(unique_walk_roots.len());
+    for root in unique_walk_roots {
+        walk_handles.push(tokio::task::spawn_blocking(move || {
+            let files = walk_directory_parallel(&root);
+            (root, Arc::new(files))
+        }));
+    }
+
+    let mut walk_cache_map: HashMap<PathBuf, Arc<Vec<PathBuf>>> = HashMap::new();
+    for wh in walk_handles {
+        if let Ok((root, files)) = wh.await {
+            walk_cache_map.insert(root, files);
+        }
+    }
+    let walk_cache = Arc::new(walk_cache_map);
+
     let mut handles = Vec::with_capacity(queries.len());
     for (idx, q) in queries.into_iter().enumerate() {
         let cwd_clone = base_cwd.clone();
+        let cache_clone = Arc::clone(&walk_cache);
         handles.push(tokio::spawn(async move {
-            run_single_query(idx + 1, &cwd_clone, q).await
+            run_single_query(idx + 1, &cwd_clone, q, cache_clone).await
         }));
     }
 
@@ -135,7 +173,12 @@ pub async fn execute_batch_search(args: &Value) -> Result<String, String> {
     Ok(out)
 }
 
-async fn run_single_query(index: usize, base_cwd: &Path, q: SearchQuery) -> String {
+async fn run_single_query(
+    index: usize,
+    base_cwd: &Path,
+    q: SearchQuery,
+    walk_cache: Arc<HashMap<PathBuf, Arc<Vec<PathBuf>>>>,
+) -> String {
     let qtype = q.query_type.trim().to_ascii_lowercase();
     let header = format!("## Query {index} [{qtype}] {}", q.pattern.trim());
 
@@ -168,15 +211,24 @@ async fn run_single_query(index: usize, base_cwd: &Path, q: SearchQuery) -> Stri
         );
     }
 
+    let prewalked = if target_root.is_dir() {
+        walk_cache.get(&normalize_existing_path(&target_root)).cloned()
+    } else {
+        None
+    };
+
     let base_owned = base_cwd.to_path_buf();
-    let res = tokio::task::spawn_blocking(move || match qtype.as_str() {
-        "text" => run_grep_query(&base_owned, &target_root, &q, true),
-        "regex" => run_grep_query(&base_owned, &target_root, &q, false),
-        "glob" => run_glob_query(&base_owned, &target_root, &q),
-        "fuzzy" => run_fuzzy_query(&base_owned, &target_root, &q),
-        other => Err(format!(
-            "unsupported query type '{other}'; expected: text, regex, glob, fuzzy, git"
-        )),
+    let res = tokio::task::spawn_blocking(move || {
+        let slice_opt = prewalked.as_deref().map(Vec::as_slice);
+        match qtype.as_str() {
+            "text" => run_grep_query(&base_owned, &target_root, &q, true, slice_opt),
+            "regex" => run_grep_query(&base_owned, &target_root, &q, false, slice_opt),
+            "glob" => run_glob_query(&base_owned, &target_root, &q, slice_opt),
+            "fuzzy" => run_fuzzy_query(&base_owned, &target_root, &q, slice_opt),
+            other => Err(format!(
+                "unsupported query type '{other}'; expected: text, regex, glob, fuzzy, git"
+            )),
+        }
     })
     .await;
 
@@ -192,6 +244,7 @@ fn run_grep_query(
     target_root: &Path,
     q: &SearchQuery,
     is_literal: bool,
+    prewalked: Option<&[PathBuf]>,
 ) -> Result<String, String> {
     if q.pattern.is_empty() {
         return Err("pattern cannot be empty for text/regex query".to_string());
@@ -228,8 +281,9 @@ fn run_grep_query(
     };
 
     let explicit_file_or_glob = target_root.is_file() || glob_filter.is_some();
-    let files = walk_candidate_files(
+    let files = filter_candidate_files(
         target_root,
+        prewalked,
         glob_filter.as_ref(),
         q.file_type.as_deref(),
         !explicit_file_or_glob,
@@ -342,13 +396,18 @@ impl Sink for CollectSink<'_> {
     }
 }
 
-fn run_glob_query(base_cwd: &Path, target_root: &Path, q: &SearchQuery) -> Result<String, String> {
+fn run_glob_query(
+    base_cwd: &Path,
+    target_root: &Path,
+    q: &SearchQuery,
+    prewalked: Option<&[PathBuf]>,
+) -> Result<String, String> {
     let max_results = q
         .max_results
         .unwrap_or(DEFAULT_MAX_RESULTS)
         .clamp(1, MAX_RESULTS_CAP);
     let matcher = compile_glob(&q.pattern, true)?;
-    let files = walk_candidate_files(target_root, None, q.file_type.as_deref(), false);
+    let files = filter_candidate_files(target_root, prewalked, None, q.file_type.as_deref(), false);
 
     let sort_mtime = q
         .sort_by
@@ -400,7 +459,12 @@ fn run_glob_query(base_cwd: &Path, target_root: &Path, q: &SearchQuery) -> Resul
     Ok(lines.join("\n"))
 }
 
-fn run_fuzzy_query(base_cwd: &Path, target_root: &Path, q: &SearchQuery) -> Result<String, String> {
+fn run_fuzzy_query(
+    base_cwd: &Path,
+    target_root: &Path,
+    q: &SearchQuery,
+    prewalked: Option<&[PathBuf]>,
+) -> Result<String, String> {
     let needle = q.pattern.trim().to_ascii_lowercase();
     if needle.is_empty() {
         return Err("fuzzy pattern cannot be empty".to_string());
@@ -409,7 +473,7 @@ fn run_fuzzy_query(base_cwd: &Path, target_root: &Path, q: &SearchQuery) -> Resu
         .max_results
         .unwrap_or(DEFAULT_MAX_RESULTS)
         .clamp(1, MAX_RESULTS_CAP);
-    let files = walk_candidate_files(target_root, None, q.file_type.as_deref(), false);
+    let files = filter_candidate_files(target_root, prewalked, None, q.file_type.as_deref(), false);
 
     let mut scored: Vec<(i32, String)> = Vec::new();
     for file in files {
@@ -484,18 +548,28 @@ fn compile_glob(raw: &str, auto_recover_bare: bool) -> Result<GlobMatcher, Strin
         .map_err(|e| format!("invalid glob '{raw}': {e}"))
 }
 
-fn walk_candidate_files(
-    target_root: &Path,
-    glob_filter: Option<&GlobMatcher>,
-    file_type: Option<&str>,
-    skip_noisy_bundles: bool,
-) -> Vec<PathBuf> {
-    if target_root.is_file() {
-        return vec![normalize_existing_path(target_root)];
-    }
+struct ThreadFileBuffer {
+    local: Vec<PathBuf>,
+    shared: Arc<Mutex<Vec<PathBuf>>>,
+}
 
+impl Drop for ThreadFileBuffer {
+    fn drop(&mut self) {
+        if !self.local.is_empty() {
+            if let Ok(mut guard) = self.shared.lock() {
+                guard.append(&mut self.local);
+            }
+        }
+    }
+}
+
+fn walk_directory_parallel(target_root: &Path) -> Vec<PathBuf> {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 6))
+        .unwrap_or(4);
     let mut builder = WalkBuilder::new(target_root);
     builder
+        .threads(threads)
         .hidden(false)
         .git_ignore(true)
         .git_global(false)
@@ -513,30 +587,69 @@ fn walk_candidate_files(
             true
         });
 
-    let mut out = Vec::new();
-    for entry in builder.build().flatten() {
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
+    let collected: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+    builder.build_parallel().run(|| {
+        let mut buf = ThreadFileBuffer {
+            local: Vec::with_capacity(64),
+            shared: Arc::clone(&collected),
+        };
+        Box::new(move |res| {
+            if let Ok(entry) = res {
+                if entry.file_type().is_some_and(|ft| ft.is_file()) {
+                    buf.local.push(strip_verbatim_prefix(entry.path()));
+                }
+            }
+            ignore::WalkState::Continue
+        })
+    });
+
+    let mut out = match Arc::try_unwrap(collected) {
+        Ok(m) => m.into_inner().unwrap_or_default(),
+        Err(arc) => arc.lock().map(|g| g.clone()).unwrap_or_default(),
+    };
+    out.sort();
+    out
+}
+
+fn filter_candidate_files(
+    target_root: &Path,
+    prewalked: Option<&[PathBuf]>,
+    glob_filter: Option<&GlobMatcher>,
+    file_type: Option<&str>,
+    skip_noisy_bundles: bool,
+) -> Vec<PathBuf> {
+    if target_root.is_file() {
+        return vec![normalize_existing_path(target_root)];
+    }
+
+    let owned_walk;
+    let candidates: &[PathBuf] = match prewalked {
+        Some(slice) => slice,
+        None => {
+            owned_walk = walk_directory_parallel(target_root);
+            &owned_walk
         }
-        let p = strip_verbatim_prefix(entry.path());
-        if skip_noisy_bundles && is_lock_or_minified(&p) {
+    };
+
+    let mut out = Vec::with_capacity(candidates.len());
+    for p in candidates {
+        if skip_noisy_bundles && is_lock_or_minified(p) {
             continue;
         }
         if let Some(ft) = file_type {
-            if !matches_file_type(&p, ft) {
+            if !matches_file_type(p, ft) {
                 continue;
             }
         }
         if let Some(gm) = glob_filter {
-            let rel = display_relative(target_root, &p);
+            let rel = display_relative(target_root, p);
             let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if !gm.is_match(&rel) && !gm.is_match(fname) {
                 continue;
             }
         }
-        out.push(p);
+        out.push(p.clone());
     }
-    out.sort();
     out
 }
 
@@ -617,14 +730,40 @@ async fn run_readonly_git(target_root: &Path, raw_args: &str) -> Result<String, 
         {
             return Err(format!("disallowed git flag in read-only mode: '{tok}'"));
         }
-        if sub_low == "branch"
-            && (matches!(tok.as_str(), "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "-f")
-                || low.starts_with("--delete")
-                || low.starts_with("--move")
-                || low.starts_with("--copy")
-                || low.starts_with("--set-upstream"))
-        {
-            return Err(format!("mutating git branch flag rejected: '{tok}'"));
+        if sub_low == "branch" && tok.starts_with('-') {
+            let allowed_branch_flag = matches!(
+                tok.as_str(),
+                "-l"
+                    | "--list"
+                    | "-a"
+                    | "--all"
+                    | "-r"
+                    | "--remotes"
+                    | "-v"
+                    | "-vv"
+                    | "--verbose"
+                    | "--show-current"
+                    | "--contains"
+                    | "--no-contains"
+                    | "--merged"
+                    | "--no-merged"
+                    | "--points-at"
+                    | "-i"
+                    | "--ignore-case"
+                    | "--no-color"
+                    | "--no-abbrev"
+            ) || low.starts_with("--color=")
+                || low.starts_with("--sort=")
+                || low.starts_with("--format=")
+                || low.starts_with("--abbrev=")
+                || low.starts_with("--contains=")
+                || low.starts_with("--no-contains=")
+                || low.starts_with("--merged=")
+                || low.starts_with("--no-merged=")
+                || low.starts_with("--points-at=");
+            if !allowed_branch_flag {
+                return Err(format!("mutating or unsupported git branch flag rejected: '{tok}'"));
+            }
         }
         if sub_low == "tag"
             && !matches!(tok.as_str(), "-l" | "--list" | "-n" | "--sort" | "--contains" | "--points-at")
@@ -633,6 +772,35 @@ async fn run_readonly_git(target_root: &Path, raw_args: &str) -> Result<String, 
             && tok.starts_with('-')
         {
             return Err(format!("mutating/unsupported git tag flag rejected: '{tok}'"));
+        }
+    }
+
+    if sub_low == "branch" && tokens.len() > 1 {
+        let has_positional = tokens[1..].iter().any(|t| !t.starts_with('-'));
+        if has_positional {
+            let has_list_or_filter = tokens[1..].iter().any(|t| {
+                let low = t.to_ascii_lowercase();
+                matches!(
+                    low.as_str(),
+                    "-l"
+                        | "--list"
+                        | "--contains"
+                        | "--no-contains"
+                        | "--merged"
+                        | "--no-merged"
+                        | "--points-at"
+                ) || low.starts_with("--contains=")
+                    || low.starts_with("--no-contains=")
+                    || low.starts_with("--merged=")
+                    || low.starts_with("--no-merged=")
+                    || low.starts_with("--points-at=")
+            });
+            if !has_list_or_filter {
+                return Err(
+                    "read-only git branch rejects positional branch names without '-l'/'--list' or filter flags ('--contains'/'--merged'/'--points-at')"
+                        .to_string(),
+                );
+            }
         }
     }
 

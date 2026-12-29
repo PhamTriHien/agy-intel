@@ -11,7 +11,7 @@ use crate::lsp::pool::{LspPool, LspQueryItem};
 use crate::lsp::registry::{probe_lsp_family, LspAvailability, LspFamily};
 use crate::mcp::protocol::{read_mcp_message, write_mcp_message};
 use crate::ops::checks::execute_run_checks;
-use crate::ops::edits::execute_apply_edits;
+use crate::ops::edits::execute_apply_edits_with_lsp;
 use crate::ops::search::execute_batch_search;
 use crate::ops::slices::execute_read_slices;
 use crate::util::budget::{enforce_budget, spill_stats};
@@ -175,10 +175,11 @@ impl McpServer {
                 Ok((enforce_budget(raw, max_chars, "read_slices"), is_err))
             }
             "apply_edits" => {
-                let (raw, is_err) = match execute_apply_edits(args).await {
-                    Ok(s) => (s, false),
-                    Err(e) => (format!("apply_edits error: {e}"), true),
-                };
+                let (raw, is_err) =
+                    match execute_apply_edits_with_lsp(args, Some(&self.lsp_pool)).await {
+                        Ok(s) => (s, false),
+                        Err(e) => (format!("apply_edits error: {e}"), true),
+                    };
                 Ok((enforce_budget(raw, max_chars, "apply_edits"), is_err))
             }
             "run_checks" => {
@@ -411,17 +412,26 @@ pub async fn render_intel_status(
     }
 
     let active = pool.active_sessions_info().await;
-    let _ = writeln!(out, "\nWarm LSP Sessions ({}):", active.len());
+    let (idle_ttl_secs, max_sessions) = pool.limits();
+    let ttl_disp = idle_ttl_secs
+        .map(|s| format!("{s}s"))
+        .unwrap_or_else(|| "disabled".to_string());
+    let _ = writeln!(
+        out,
+        "\nWarm LSP Sessions ({}, idle_ttl={ttl_disp}, max_sessions={max_sessions}):",
+        active.len()
+    );
     if active.is_empty() {
         let _ = writeln!(out, "  (none)");
     } else {
         for s in active {
             let _ = writeln!(
                 out,
-                "  {} @ {} (uptime={}s, diag_files={}, {})",
+                "  {} @ {} (uptime={}s, idle={}s, diag_files={}, {})",
                 s.family,
                 s.root_dir.display(),
                 s.uptime_secs,
+                s.idle_secs,
                 s.cached_diag_files,
                 s.server_version
             );
@@ -678,7 +688,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "lsp_query",
-            "description": "Execute 1-15 batched semantic queries against persistent live Language Servers (rust-analyzer, dart language-server, typescript-language-server/vtsls, basedpyright/pyright/pylsp, clangd, gopls, jdtls). Lines/columns are 1-based; passing 'symbol' resolves the exact UTF-16 column automatically.",
+            "description": "Execute 1-15 parallel semantic queries against persistent live Language Servers (rust-analyzer, dart language-server, typescript-language-server/vtsls, basedpyright/pyright/pylsp, clangd, gopls, jdtls) with idle auto-reaping and rename_preview. Lines/columns are 1-based; passing 'symbol' resolves the exact UTF-16 column automatically.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -705,7 +715,8 @@ pub fn tool_definitions() -> Vec<Value> {
                                         "document_symbols",
                                         "workspace_symbols",
                                         "incoming_calls",
-                                        "outgoing_calls"
+                                        "outgoing_calls",
+                                        "rename_preview"
                                     ]
                                 },
                                 "file": {
@@ -725,6 +736,10 @@ pub fn tool_definitions() -> Vec<Value> {
                                 "symbol": {
                                     "type": "string",
                                     "description": "Identifier name to locate on line/file, or query string for workspace_symbols."
+                                },
+                                "newName": {
+                                    "type": "string",
+                                    "description": "New identifier name for op='rename_preview' (read-only preview; never modifies disk)."
                                 },
                                 "language": {
                                     "type": "string",

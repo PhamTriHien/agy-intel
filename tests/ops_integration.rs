@@ -8,8 +8,30 @@ use agy_intel::ops::search::execute_batch_search;
 use agy_intel::ops::slices::execute_read_slices;
 use serde_json::{json, Value};
 
+fn run_git_init_fixture(dir: &std::path::Path) {
+    for args in [
+        &["init"][..],
+        &["config", "user.name", "Fixture Tester"][..],
+        &["config", "user.email", "fixture@example.com"][..],
+        &["add", "."][..],
+        &["commit", "-m", "seed fixture commit"][..],
+    ] {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git fixture setup command failed");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 #[tokio::test]
-async fn batch_search_text_regex_glob_fuzzy_lockfile_and_readonly_git() {
+async fn batch_search_parallel_walk_lockfile_and_hardened_readonly_git() {
     let dir = tempfile::tempdir().unwrap();
     let src_dir = dir.path().join("src");
     std::fs::create_dir_all(&src_dir).unwrap();
@@ -30,6 +52,7 @@ async fn batch_search_text_regex_glob_fuzzy_lockfile_and_readonly_git() {
     )
     .unwrap();
 
+    run_git_init_fixture(dir.path());
     let cwd = dir.path().to_string_lossy().to_string();
 
     let out = execute_batch_search(&json!({
@@ -44,13 +67,22 @@ async fn batch_search_text_regex_glob_fuzzy_lockfile_and_readonly_git() {
     .await
     .unwrap();
 
-    assert!(out.contains("src/alpha.rs:L1"), "expected alpha.rs match in:\n{out}");
+    assert!(
+        out.contains("src/alpha.rs:L1"),
+        "expected alpha.rs match in:\n{out}"
+    );
     assert!(
         !out.contains("Cargo.lock"),
         "expected Cargo.lock skipped by default in text search:\n{out}"
     );
-    assert!(out.contains("src/beta.ts:L1"), "expected regex match in:\n{out}");
-    assert!(out.contains("src/beta.ts"), "expected glob/fuzzy match in:\n{out}");
+    assert!(
+        out.contains("src/beta.ts:L1"),
+        "expected regex match in:\n{out}"
+    );
+    assert!(
+        out.contains("src/beta.ts"),
+        "expected glob/fuzzy match in:\n{out}"
+    );
 
     // Explicit path override searches Cargo.lock when asked
     let lock_out = execute_batch_search(&json!({
@@ -63,59 +95,135 @@ async fn batch_search_text_regex_glob_fuzzy_lockfile_and_readonly_git() {
     .unwrap();
     assert!(lock_out.contains("Cargo.lock:L2"));
 
-    // Read-only git works on repo root, mutating git rejected
-    let repo_root = env!("CARGO_MANIFEST_DIR");
+    // Read-only git queries work; branch creation & mutating commands rejected
     let git_out = execute_batch_search(&json!({
-        "cwd": repo_root,
+        "cwd": cwd,
         "queries": [
             { "type": "git", "pattern": "log --oneline -1" },
+            { "type": "git", "pattern": "branch --show-current" },
+            { "type": "git", "pattern": "branch -a" },
+            { "type": "git", "pattern": "branch evil-created-branch" },
+            { "type": "git", "pattern": "branch -D main" },
             { "type": "git", "pattern": "commit -m forbidden" },
             { "type": "git", "pattern": "-c core.editor=calc status" }
         ]
     }))
     .await
     .unwrap();
-    assert!(git_out.contains("initial release") || git_out.contains("AGENTS.md") || git_out.contains("fix(rust)"));
+
+    assert!(
+        git_out.contains("seed fixture commit"),
+        "expected deterministic temp commit in:\n{git_out}"
+    );
+    assert!(
+        git_out.contains("rejects positional branch names"),
+        "expected branch creation rejection in:\n{git_out}"
+    );
+    assert!(
+        git_out.contains("mutating or unsupported git branch flag rejected"),
+        "expected branch -D rejection in:\n{git_out}"
+    );
     assert!(git_out.contains("not in read-only allowlist"));
     assert!(git_out.contains("disallowed in read-only mode"));
+
+    // Confirm evil-created-branch was truly NOT created in git
+    let check_branch = Command::new("git")
+        .args(["branch", "--list", "evil-created-branch"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&check_branch.stdout).trim().is_empty(),
+        "evil-created-branch must not exist"
+    );
 }
 
 #[test]
-fn read_slices_supports_windows_absolute_line_ranges_and_ast_symbols() {
+fn read_slices_supports_windows_absolute_line_ranges_generics_and_multilang_symbols() {
     let dir = tempfile::tempdir().unwrap();
     let rs_path = dir.path().join("sample.rs");
     std::fs::write(
         &rs_path,
-        "pub struct Calc;\nimpl Calc {\n    pub fn double(v: i32) -> i32 {\n        v * 2\n    }\n}\npub fn greet() -> &'static str {\n    \"hi\"\n}\n",
+        concat!(
+            "pub struct Cache<K, V>(std::marker::PhantomData<(K, V)>);\n",
+            "impl<K, V> Cache<K, V> {\n",
+            "    pub fn get(&self) -> usize {\n",
+            "        42\n",
+            "    }\n",
+            "}\n",
+            "impl<K, V> std::fmt::Display for Cache<K, V> {\n",
+            "    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n",
+            "        write!(f, \"cache\")\n",
+            "    }\n",
+            "}\n",
+            "pub fn greet() -> &'static str {\n",
+            "    \"hi\"\n",
+            "}\n",
+        ),
     )
     .unwrap();
 
-    let abs_spec = format!("{}:1-3,7-9", rs_path.display());
+    std::fs::write(
+        dir.path().join("service.ts"),
+        "export class Service {\n  start(): number {\n    return 7;\n  }\n}\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.path().join("pipe.py"),
+        "class Pipeline:\n    def process(self, x: int) -> int:\n        return x + 1\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.path().join("store.dart"),
+        "class CounterStore {\n  int value = 0;\n  void increment() {\n    value += 1;\n  }\n}\n",
+    )
+    .unwrap();
+
+    let abs_spec = format!("{}:1-5,12-14", rs_path.display());
     let out = execute_read_slices(&json!({
         "cwd": dir.path().to_string_lossy(),
         "lineRanges": [abs_spec],
-        "symbols": ["sample.rs::greet,Calc.double"]
+        "symbols": [
+            "sample.rs::greet,Cache.get,Cache<K, V>::get,Display.fmt,WrongParent.greet",
+            "service.ts::Service.start",
+            "pipe.py::Pipeline.process",
+            "store.dart::CounterStore.increment"
+        ]
     }))
     .unwrap();
 
-    assert!(out.contains("[L1-L3 of 9]"), "got:\n{out}");
-    assert!(out.contains("fn greet [L7-L9]"), "got:\n{out}");
-    assert!(out.contains("method double [L3-L5]"), "got:\n{out}");
+    assert!(out.contains("[L1-L5 of 14]"), "got:\n{out}");
+    assert!(out.contains("fn greet [L12-L14]"), "got:\n{out}");
+    assert!(out.contains("method get [L3-L5]"), "got:\n{out}");
+    assert!(out.contains("method fmt [L8-L10]"), "got:\n{out}");
+    assert!(
+        out.contains("WrongParent.greet [NOT FOUND]"),
+        "qualified mismatch must not match top-level greet:\n{out}"
+    );
+    assert!(out.contains("service.ts :: method start [L2-L4]"), "got:\n{out}");
+    assert!(out.contains("pipe.py :: method process [L2-L3]"), "got:\n{out}");
+    assert!(
+        out.contains("store.dart :: method increment [L3-L5]"),
+        "got:\n{out}"
+    );
 }
 
 #[tokio::test]
-async fn apply_edits_atomicity_crlf_bom_drift_boundary_and_verify() {
+async fn apply_edits_atomicity_crlf_bom_drift_duplicate_rollback_best_effort_and_verify() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_string_lossy().to_string();
 
-    // 1. CRLF + UTF-8 BOM preservation
+    // 1. CRLF + UTF-8 BOM preservation + drift auto-recovery + inline verify
     let crlf_file = dir.path().join("win.rs");
     let mut initial_bytes = Vec::new();
     initial_bytes.extend_from_slice("\u{feff}".as_bytes());
-    initial_bytes.extend_from_slice(b"fn one() -> i32 {\r\n    1\r\n}\r\nfn two() -> i32 {\r\n    2\r\n}\r\n");
+    initial_bytes.extend_from_slice(
+        b"fn one() -> i32 {\r\n    1\r\n}\r\nfn two() -> i32 {\r\n    2\r\n}\r\n",
+    );
     std::fs::write(&crlf_file, &initial_bytes).unwrap();
 
-    // Pass stringified JSON edits (hub-2.43.1 lazy mode format) + drifted startLine (L30 instead of L4, drift <= 50)
     let edits_str = serde_json::to_string(&json!([
         {
             "path": "win.rs",
@@ -144,40 +252,105 @@ async fn apply_edits_atomicity_crlf_bom_drift_boundary_and_verify() {
     .await
     .unwrap();
 
-    assert!(res.contains("auto-recovered"), "expected drift recovery in:\n{res}");
-    assert!(res.contains("VERIFY_OK"), "expected inline verify output in:\n{res}");
+    assert!(
+        res.contains("auto-recovered"),
+        "expected drift recovery in:\n{res}"
+    );
+    assert!(
+        res.contains("VERIFY_OK"),
+        "expected inline verify output in:\n{res}"
+    );
     assert!(dir.path().join("sub/created.txt").is_file());
 
     let updated_bytes = std::fs::read(&crlf_file).unwrap();
-    assert!(updated_bytes.starts_with("\u{feff}".as_bytes()), "UTF-8 BOM must be preserved");
+    assert!(
+        updated_bytes.starts_with("\u{feff}".as_bytes()),
+        "UTF-8 BOM must be preserved"
+    );
     let updated_str = std::str::from_utf8(&updated_bytes).unwrap();
-    assert!(updated_str.contains("    22\r\n"), "CRLF line endings must be preserved");
+    assert!(
+        updated_str.contains("    22\r\n"),
+        "CRLF line endings must be preserved"
+    );
 
-    // 2. Atomic rollback when bestEffort=false and second file fails
-    let before_rollback = std::fs::read(&crlf_file).unwrap();
-    let bad_batch = execute_apply_edits(&json!({
+    // 2. Duplicate target file in same batch is rejected atomically
+    let before_dup = std::fs::read(&crlf_file).unwrap();
+    let dup_res = execute_apply_edits(&json!({
         "cwd": cwd,
         "bestEffort": false,
         "edits": [
-            {
-                "path": "win.rs",
-                "hunks": [{ "target": "22", "replacement": "999" }]
-            },
-            {
-                "path": "win.rs",
-                "hunks": [{ "target": "NON_EXISTENT_LINE_XYZ", "replacement": "0" }]
-            }
+            { "path": "win.rs", "hunks": [{ "target": "    1", "replacement": "    11" }] },
+            { "path": "win.rs", "hunks": [{ "target": "    22", "replacement": "    33" }] }
         ]
     }))
     .await;
-    assert!(bad_batch.is_err(), "expected atomic failure");
+    assert!(dup_res.is_err());
+    assert!(
+        dup_res.unwrap_err().contains("duplicate target file"),
+        "expected duplicate file rejection"
+    );
+    assert_eq!(std::fs::read(&crlf_file).unwrap(), before_dup);
+
+    // 3. True disk rollback when mid-batch write fails (readonly second file)
+    let file_a = dir.path().join("rollback_a.txt");
+    let file_b = dir.path().join("rollback_b.txt");
+    std::fs::write(&file_a, "original_a\n").unwrap();
+    std::fs::write(&file_b, "original_b\n").unwrap();
+
+    let mut perms_b = std::fs::metadata(&file_b).unwrap().permissions();
+    perms_b.set_readonly(true);
+    std::fs::set_permissions(&file_b, perms_b.clone()).unwrap();
+
+    let rb_res = execute_apply_edits(&json!({
+        "cwd": cwd,
+        "bestEffort": false,
+        "edits": [
+            { "path": "rollback_a.txt", "hunks": [{ "target": "original_a", "replacement": "mutated_a" }] },
+            { "path": "rollback_b.txt", "hunks": [{ "target": "original_b", "replacement": "mutated_b" }] }
+        ]
+    }))
+    .await;
+
+    // Clear readonly immediately so TempDir cleans up cleanly on Windows
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file_b, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms_b.set_readonly(false);
+        std::fs::set_permissions(&file_b, perms_b).unwrap();
+    }
+
+    assert!(rb_res.is_err(), "expected disk write failure on readonly file");
+    let rb_err = rb_res.unwrap_err();
+    assert!(
+        rb_err.contains("rolled back 1 prior file(s)"),
+        "expected rollback confirmation in:\n{rb_err}"
+    );
     assert_eq!(
-        std::fs::read(&crlf_file).unwrap(),
-        before_rollback,
-        "0 bytes should change on atomic failure"
+        std::fs::read_to_string(&file_a).unwrap(),
+        "original_a\n",
+        "rollback_a.txt must be restored verbatim after rollback_b.txt failed"
     );
 
-    // 3. Workspace boundary escape & .git write blocked
+    // 4. bestEffort=true applies valid file while reporting failing file
+    let be_out = execute_apply_edits(&json!({
+        "cwd": cwd,
+        "bestEffort": true,
+        "edits": [
+            { "path": "rollback_a.txt", "hunks": [{ "target": "original_a", "replacement": "partial_ok_a" }] },
+            { "path": "missing_file.txt", "hunks": [{ "target": "x", "replacement": "y" }] }
+        ]
+    }))
+    .await
+    .unwrap();
+    assert!(be_out.contains("1 file(s) succeeded, 1 failed"), "got:\n{be_out}");
+    assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "partial_ok_a\n");
+
+    // 5. Workspace boundary escape & .git write blocked
     let esc = execute_apply_edits(&json!({
         "cwd": cwd,
         "edits": [{ "path": "../escape.txt", "create": "bad" }]
@@ -194,10 +367,13 @@ async fn apply_edits_atomicity_crlf_bom_drift_boundary_and_verify() {
 }
 
 #[tokio::test]
-async fn run_checks_concurrent_and_full_mode() {
+async fn run_checks_concurrent_full_compact_fail_fast_timeout_and_boundary() {
     let dir = tempfile::tempdir().unwrap();
-    let out = execute_run_checks(&json!({
-        "cwd": dir.path().to_string_lossy(),
+    let cwd = dir.path().to_string_lossy().to_string();
+
+    // 1. Full mode preserves every line
+    let full_out = execute_run_checks(&json!({
+        "cwd": cwd,
         "outputMode": "full",
         "commands": [
             { "name": "echo-a", "command": "Write-Output 'WARN_VISIBLE_A'" },
@@ -206,9 +382,68 @@ async fn run_checks_concurrent_and_full_mode() {
     }))
     .await
     .unwrap();
+    assert!(
+        full_out.contains("2 passed, 0 failed/skipped (mode=full)"),
+        "got:\n{full_out}"
+    );
+    assert!(full_out.contains("WARN_VISIBLE_A") && full_out.contains("OK_B"));
 
-    assert!(out.contains("2 passed, 0 failed/skipped (mode=full)"), "got:\n{out}");
-    assert!(out.contains("WARN_VISIBLE_A") && out.contains("OK_B"));
+    // 2. Compact mode folds long logs
+    let compact_out = execute_run_checks(&json!({
+        "cwd": cwd,
+        "outputMode": "compact",
+        "commands": [
+            { "name": "verbose", "command": "1..30 | ForEach-Object { Write-Output \"line-$_\" }" }
+        ]
+    }))
+    .await
+    .unwrap();
+    assert!(
+        compact_out.contains("line(s) folded"),
+        "expected compact folding in:\n{compact_out}"
+    );
+
+    // 3. failFast skips subsequent commands when concurrency=1
+    let ff_out = execute_run_checks(&json!({
+        "cwd": cwd,
+        "concurrency": 1,
+        "failFast": true,
+        "commands": [
+            { "name": "step-fail", "command": "exit 1" },
+            { "name": "step-skip", "command": "Write-Output ('MARKER_' + 'UNREACHED')" }
+        ]
+    }))
+    .await
+    .unwrap();
+    assert!(
+        ff_out.contains("skipped due to failFast") && !ff_out.contains("MARKER_UNREACHED"),
+        "expected failFast skip in:\n{ff_out}"
+    );
+
+    // 4. Timeout kills hung child process tree + boundary check rejects escaping cwd
+    let t0 = Instant::now();
+    let timeout_and_esc = execute_run_checks(&json!({
+        "cwd": cwd,
+        "commands": [
+            { "name": "slow-sleep", "command": "Start-Sleep -Seconds 30", "timeoutSec": 5 },
+            { "name": "escape-cwd", "command": "Write-Output 'NO'", "cwd": ".." }
+        ]
+    }))
+    .await
+    .unwrap();
+    let elapsed_secs = t0.elapsed().as_secs();
+    assert!(
+        timeout_and_esc.contains("[TIMEOUT] slow-sleep"),
+        "expected TIMEOUT status in:\n{timeout_and_esc}"
+    );
+    assert!(
+        elapsed_secs < 15,
+        "expected process-tree kill shortly after 5s timeout, took {elapsed_secs}s"
+    );
+    assert!(
+        timeout_and_esc.contains("escapes workspace boundary"),
+        "expected cwd boundary rejection in:\n{timeout_and_esc}"
+    );
 }
 
 #[test]
@@ -245,7 +480,11 @@ fn native_session_start_hook_outputs_valid_inject_steps_fast() {
 
     assert!(msg.contains("[agy-intel startup snapshot]"), "got:\n{msg}");
     assert!(msg.contains("Cargo.toml"), "expected Cargo.toml in:\n{msg}");
-    assert!(msg.len() <= 1500, "snapshot exceeded 1500B: {}", msg.len());
+    assert!(
+        msg.len() <= 1500,
+        "snapshot exceeded 1500B: {}",
+        msg.len()
+    );
     assert!(
         elapsed_ms < 1000,
         "expected fast native hook startup, took {elapsed_ms}ms"

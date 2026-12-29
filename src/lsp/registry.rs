@@ -9,6 +9,13 @@ use crate::ast::languages::LangId;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+struct CandidateSpec {
+    bin_name: &'static str,
+    lsp_args: &'static [&'static str],
+    version_bin_override: Option<&'static str>,
+    probe_args: &'static [&'static str],
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum LspFamily {
     Rust,
@@ -71,7 +78,7 @@ impl LspFamily {
         match self {
             Self::Rust => "rustup component add rust-analyzer",
             Self::Dart => "Install Flutter/Dart SDK and ensure dart is on PATH",
-            Self::TypeScript => "npm i -g typescript-language-server typescript",
+            Self::TypeScript => "npm i -g typescript-language-server typescript@6",
             Self::Python => "pip install basedpyright",
             Self::Cpp => "Install LLVM/clangd and add clangd to PATH",
             Self::Go => "go install golang.org/x/tools/gopls@latest",
@@ -79,23 +86,72 @@ impl LspFamily {
         }
     }
 
-    fn candidates(&self) -> &'static [(&'static str, &'static [&'static str], &'static [&'static str])] {
-        // (binary_name, lsp_stdio_args, probe_version_args)
+    fn candidates(&self) -> &'static [CandidateSpec] {
         match self {
-            Self::Rust => &[("rust-analyzer", &[], &["--version"])],
-            Self::Dart => &[("dart", &["language-server", "--protocol=lsp"], &["--version"])],
+            Self::Rust => &[CandidateSpec {
+                bin_name: "rust-analyzer",
+                lsp_args: &[],
+                version_bin_override: None,
+                probe_args: &["--version"],
+            }],
+            Self::Dart => &[CandidateSpec {
+                bin_name: "dart",
+                lsp_args: &["language-server", "--protocol=lsp"],
+                version_bin_override: None,
+                probe_args: &["--version"],
+            }],
             Self::TypeScript => &[
-                ("vtsls", &["--stdio"], &["--version"]),
-                ("typescript-language-server", &["--stdio"], &["--version"]),
+                CandidateSpec {
+                    bin_name: "vtsls",
+                    lsp_args: &["--stdio"],
+                    version_bin_override: None,
+                    probe_args: &["--version"],
+                },
+                CandidateSpec {
+                    bin_name: "typescript-language-server",
+                    lsp_args: &["--stdio"],
+                    version_bin_override: None,
+                    probe_args: &["--version"],
+                },
             ],
             Self::Python => &[
-                ("basedpyright-langserver", &["--stdio"], &["--version"]),
-                ("pyright-langserver", &["--stdio"], &["--version"]),
-                ("pylsp", &[], &["--version"]),
+                CandidateSpec {
+                    bin_name: "basedpyright-langserver",
+                    lsp_args: &["--stdio"],
+                    version_bin_override: Some("basedpyright"),
+                    probe_args: &["--version"],
+                },
+                CandidateSpec {
+                    bin_name: "pyright-langserver",
+                    lsp_args: &["--stdio"],
+                    version_bin_override: Some("pyright"),
+                    probe_args: &["--version"],
+                },
+                CandidateSpec {
+                    bin_name: "pylsp",
+                    lsp_args: &[],
+                    version_bin_override: None,
+                    probe_args: &["--version"],
+                },
             ],
-            Self::Cpp => &[("clangd", &["--background-index=false"], &["--version"])],
-            Self::Go => &[("gopls", &["serve"], &["version"])],
-            Self::Java => &[("jdtls", &[], &["--help"])],
+            Self::Cpp => &[CandidateSpec {
+                bin_name: "clangd",
+                lsp_args: &["--background-index=false"],
+                version_bin_override: None,
+                probe_args: &["--version"],
+            }],
+            Self::Go => &[CandidateSpec {
+                bin_name: "gopls",
+                lsp_args: &["serve"],
+                version_bin_override: None,
+                probe_args: &["version"],
+            }],
+            Self::Java => &[CandidateSpec {
+                bin_name: "jdtls",
+                lsp_args: &[],
+                version_bin_override: None,
+                probe_args: &["--help"],
+            }],
         }
     }
 }
@@ -140,13 +196,13 @@ async fn probe_lsp_uncached(family: LspFamily) -> LspAvailability {
             let parts: Vec<&str> = trimmed.split_whitespace().collect();
             let bin = PathBuf::from(parts[0]);
             let extra_args: Vec<String> = parts[1..].iter().map(|s| (*s).to_string()).collect();
-            match verify_executable(&bin, &["--version"]).await {
+            match verify_executable(&bin, &[], &["--version"], parts[0]).await {
                 Ok(ver) => {
                     let default_args: Vec<String> = if extra_args.is_empty() {
                         family
                             .candidates()
                             .first()
-                            .map(|(_, a, _)| a.iter().map(|s| (*s).to_string()).collect())
+                            .map(|c| c.lsp_args.iter().map(|s| (*s).to_string()).collect())
                             .unwrap_or_default()
                     } else {
                         extra_args
@@ -168,25 +224,40 @@ async fn probe_lsp_uncached(family: LspFamily) -> LspAvailability {
     }
 
     let mut last_failure = None;
-    for (bin_name, lsp_args, probe_args) in family.candidates() {
-        let Some(candidate_path) = locate_candidate_binary(family, bin_name) else {
+    for spec in family.candidates() {
+        let Some((program, prefix_args)) = locate_candidate_binary(family, spec.bin_name) else {
             continue;
         };
-        match verify_executable(&candidate_path, probe_args).await {
+
+        let probe_outcome = if let Some(ver_bin) = spec.version_bin_override {
+            if let Some((ver_prog, ver_prefix)) = locate_version_companion(&program, ver_bin) {
+                verify_executable(&ver_prog, &ver_prefix, spec.probe_args, ver_bin).await
+            } else if program.is_file() {
+                Ok(format!("{} (installed)", spec.bin_name))
+            } else {
+                Err("executable not found".to_string())
+            }
+        } else {
+            verify_executable(&program, &prefix_args, spec.probe_args, spec.bin_name).await
+        };
+
+        match probe_outcome {
             Ok(version_line) => {
+                let mut full_args = prefix_args;
+                full_args.extend(spec.lsp_args.iter().map(|s| (*s).to_string()));
                 return LspAvailability::Available(ResolvedLspCommand {
-                    program: candidate_path,
-                    args: lsp_args.iter().map(|s| (*s).to_string()).collect(),
+                    program,
+                    args: full_args,
                     version_line,
                 });
             }
             Err(err) => {
-                last_failure = Some(format!("{} ({})", candidate_path.display(), err));
+                last_failure = Some(format!("{} ({})", program.display(), err));
             }
         }
     }
 
-    let names: Vec<&str> = family.candidates().iter().map(|(n, _, _)| *n).collect();
+    let names: Vec<&str> = family.candidates().iter().map(|c| c.bin_name).collect();
     let reason = match last_failure {
         Some(detail) => detail,
         None => format!("not found on PATH (checked: {})", names.join(", ")),
@@ -197,24 +268,97 @@ async fn probe_lsp_uncached(family: LspFamily) -> LspAvailability {
     }
 }
 
-fn locate_candidate_binary(family: LspFamily, bin_name: &str) -> Option<PathBuf> {
+fn locate_version_companion(main_program: &Path, companion_name: &str) -> Option<(PathBuf, Vec<String>)> {
+    if let Some(dir) = main_program.parent() {
+        for ext in ["exe", "cmd", ""] {
+            let candidate = if ext.is_empty() {
+                dir.join(companion_name)
+            } else {
+                dir.join(format!("{companion_name}.{ext}"))
+            };
+            if candidate.is_file() {
+                if let Some(unwrapped) = resolve_windows_npm_cmd(&candidate) {
+                    return Some(unwrapped);
+                }
+                return Some((candidate, Vec::new()));
+            }
+        }
+    }
+    let found = which::which(companion_name).ok()?;
+    if let Some(unwrapped) = resolve_windows_npm_cmd(&found) {
+        return Some(unwrapped);
+    }
+    Some((found, Vec::new()))
+}
+
+fn locate_candidate_binary(family: LspFamily, bin_name: &str) -> Option<(PathBuf, Vec<String>)> {
     if family == LspFamily::Dart {
         if let Ok(found) = which::which(bin_name) {
             if let Some(direct_exe) = resolve_windows_dart_exe(&found) {
-                return Some(direct_exe);
+                return Some((direct_exe, Vec::new()));
             }
-            return Some(found);
+            return Some((found, Vec::new()));
         }
         #[cfg(windows)]
         {
             let known = PathBuf::from(r"C:\src\flutter\bin\cache\dart-sdk\bin\dart.exe");
             if known.is_file() {
-                return Some(known);
+                return Some((known, Vec::new()));
             }
         }
         return None;
     }
-    which::which(bin_name).ok()
+
+    let found = which::which(bin_name).ok()?;
+    if let Some(unwrapped) = resolve_windows_npm_cmd(&found) {
+        return Some(unwrapped);
+    }
+    Some((found, Vec::new()))
+}
+
+fn resolve_windows_npm_cmd(found_path: &Path) -> Option<(PathBuf, Vec<String>)> {
+    let ext = found_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext != "cmd" && ext != "bat" {
+        return None;
+    }
+    let cmd_dir = found_path.parent()?;
+    let content = std::fs::read_to_string(found_path).ok()?;
+
+    let mut script_rel: Option<String> = None;
+    for chunk in content.split('"') {
+        let trimmed = chunk.trim();
+        let rest = trimmed
+            .strip_prefix("%dp0%\\")
+            .or_else(|| trimmed.strip_prefix("%~dp0\\"))
+            .or_else(|| trimmed.strip_prefix("%dp0%/"))
+            .or_else(|| trimmed.strip_prefix("%~dp0/"));
+        if let Some(rel) = rest {
+            let low = rel.to_ascii_lowercase();
+            if low.ends_with(".js") || low.ends_with(".mjs") || low.ends_with(".cjs") {
+                script_rel = Some(rel.to_string());
+                break;
+            }
+        }
+    }
+
+    let rel = script_rel?;
+    let script_path = cmd_dir.join(rel);
+    if !script_path.is_file() {
+        return None;
+    }
+
+    let local_node = cmd_dir.join("node.exe");
+    let node_exe = if local_node.is_file() {
+        local_node
+    } else {
+        which::which("node").ok()?
+    };
+
+    Some((node_exe, vec![script_path.to_string_lossy().into_owned()]))
 }
 
 fn resolve_windows_dart_exe(found_path: &Path) -> Option<PathBuf> {
@@ -242,9 +386,15 @@ fn resolve_windows_dart_exe(found_path: &Path) -> Option<PathBuf> {
     None
 }
 
-async fn verify_executable(program: &Path, probe_args: &[&str]) -> Result<String, String> {
+async fn verify_executable(
+    program: &Path,
+    prefix_args: &[String],
+    probe_args: &[&str],
+    display_label: &str,
+) -> Result<String, String> {
     let mut cmd = tokio::process::Command::new(program);
-    cmd.args(probe_args)
+    cmd.args(prefix_args)
+        .args(probe_args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -256,9 +406,9 @@ async fn verify_executable(program: &Path, probe_args: &[&str]) -> Result<String
         .spawn()
         .map_err(|e| format!("spawn failed: {e}"))?;
 
-    let output = tokio::time::timeout(Duration::from_secs(3), child.wait_with_output())
+    let output = tokio::time::timeout(Duration::from_secs(6), child.wait_with_output())
         .await
-        .map_err(|_| "version probe timed out after 3s".to_string())?
+        .map_err(|_| "version probe timed out after 6s".to_string())?
         .map_err(|e| format!("wait failed: {e}"))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -269,15 +419,15 @@ async fn verify_executable(program: &Path, probe_args: &[&str]) -> Result<String
         return Err("rustup proxy shim present without installed component".to_string());
     }
 
-    let name_low = program
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let strict_zero = name_low.contains("rust-analyzer")
-        || name_low.starts_with("dart")
-        || name_low.contains("clangd")
-        || name_low.contains("gopls");
+    let label_low = display_label.to_ascii_lowercase();
+    let strict_zero = label_low.contains("rust-analyzer")
+        || label_low.starts_with("dart")
+        || label_low.contains("clangd")
+        || label_low.contains("gopls")
+        || label_low.contains("typescript-language-server")
+        || label_low.contains("vtsls")
+        || label_low.contains("basedpyright")
+        || label_low.contains("pyright");
 
     if strict_zero && !output.status.success() {
         let first_err = combined
@@ -287,7 +437,7 @@ async fn verify_executable(program: &Path, probe_args: &[&str]) -> Result<String
         return Err(first_err.trim().to_string());
     }
 
-    let summary = combined
+    let raw_summary: String = combined
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
@@ -295,5 +445,14 @@ async fn verify_executable(program: &Path, probe_args: &[&str]) -> Result<String
         .chars()
         .take(100)
         .collect();
-    Ok(summary)
+
+    if raw_summary
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == '.' || c == '-')
+        && !raw_summary.is_empty()
+    {
+        Ok(format!("{display_label} {raw_summary}"))
+    } else {
+        Ok(raw_summary)
+    }
 }

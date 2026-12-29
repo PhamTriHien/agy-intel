@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -47,6 +47,9 @@ pub struct LspClient {
     pub root_uri: Uri,
     pub started_at: Instant,
     pub server_version: String,
+    last_used_ms: AtomicU64,
+    last_edit_ms: AtomicU64,
+    last_edit_diag_seq: AtomicU64,
     writer: Arc<Mutex<ChildStdin>>,
     child: Mutex<Child>,
     state: Arc<SharedState>,
@@ -129,6 +132,9 @@ impl LspClient {
             root_uri: root_uri.clone(),
             started_at: Instant::now(),
             server_version: cmd_spec.version_line.clone(),
+            last_used_ms: AtomicU64::new(0),
+            last_edit_ms: AtomicU64::new(0),
+            last_edit_diag_seq: AtomicU64::new(0),
             writer,
             child: Mutex::new(child),
             state,
@@ -157,6 +163,9 @@ impl LspClient {
                 "workspace": {
                     "workspaceFolders": true,
                     "configuration": true,
+                    "didChangeWatchedFiles": {
+                        "dynamicRegistration": false
+                    },
                     "symbol": {}
                 },
                 "textDocument": {
@@ -172,6 +181,7 @@ impl LspClient {
                     "hover": { "contentFormat": ["markdown", "plaintext"] },
                     "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
                     "callHierarchy": { "dynamicRegistration": false },
+                    "rename": { "prepareSupport": true },
                     "publishDiagnostics": { "relatedInformation": true },
                     "diagnostic": { "dynamicRegistration": false }
                 },
@@ -189,8 +199,27 @@ impl LspClient {
             .cloned()
             .unwrap_or(Value::Null);
         temp_client.notify("initialized", json!({})).await?;
+        temp_client.touch();
 
         Ok(Arc::new(temp_client))
+    }
+
+    pub fn touch(&self) {
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        self.last_used_ms.store(now_ms, Ordering::Release);
+    }
+
+    fn record_workspace_mutation(&self) {
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        let cur_seq = self.state.diag_seq.load(Ordering::Acquire).max(0) as u64;
+        self.last_edit_diag_seq.store(cur_seq, Ordering::Release);
+        self.last_edit_ms.store(now_ms, Ordering::Release);
+    }
+
+    pub fn idle_duration(&self) -> Duration {
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        let last = self.last_used_ms.load(Ordering::Acquire);
+        Duration::from_millis(now_ms.saturating_sub(last))
     }
 
     pub fn is_alive(&self) -> bool {
@@ -207,6 +236,7 @@ impl LspClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, String> {
+        self.touch();
         let deadline = Instant::now() + timeout;
         loop {
             let now = Instant::now();
@@ -217,7 +247,10 @@ impl LspClient {
                 ));
             }
             match self.request_once(method, params.clone(), deadline - now).await {
-                Ok(val) => return Ok(val),
+                Ok(val) => {
+                    self.touch();
+                    return Ok(val);
+                }
                 Err(err)
                     if (err.contains("LSP error (-32801)")
                         || err.contains("LSP error (-32802)"))
@@ -273,6 +306,7 @@ impl LspClient {
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+        self.touch();
         let payload = json!({
             "jsonrpc": "2.0",
             "method": method,
@@ -281,7 +315,12 @@ impl LspClient {
         write_lsp_frame(&self.writer, &payload).await
     }
 
-    pub async fn sync_document(&self, path: &Path, lang: LangId) -> Result<(Uri, String), String> {
+    pub async fn sync_document(
+        &self,
+        path: &Path,
+        lang: LangId,
+    ) -> Result<(Uri, String, bool), String> {
+        self.touch();
         let clean = normalize_existing_path(path);
         let uri = path_to_lsp_uri(&clean)?;
         let key = normalized_path_key(&clean);
@@ -305,6 +344,7 @@ impl LspClient {
                 entry.content_hash = hash;
                 let version = entry.version;
                 drop(docs);
+                self.record_workspace_mutation();
                 self.notify(
                     "textDocument/didChange",
                     json!({
@@ -318,32 +358,131 @@ impl LspClient {
                     }),
                 )
                 .await?;
+                self.notify(
+                    "textDocument/didSave",
+                    json!({
+                        "textDocument": { "uri": uri.as_str() }
+                    }),
+                )
+                .await?;
+                return Ok((uri, text, true));
             }
-        } else {
-            docs.insert(
-                key,
-                OpenedDoc {
-                    version: 1,
-                    mtime,
-                    content_hash: hash,
-                },
-            );
-            drop(docs);
-            self.notify(
-                "textDocument/didOpen",
-                json!({
-                    "textDocument": {
-                        "uri": uri.as_str(),
-                        "languageId": lang.lsp_language_id(),
-                        "version": 1,
-                        "text": text
-                    }
-                }),
-            )
-            .await?;
+            return Ok((uri, text, false));
         }
 
-        Ok((uri, text))
+        docs.insert(
+            key,
+            OpenedDoc {
+                version: 1,
+                mtime,
+                content_hash: hash,
+            },
+        );
+        drop(docs);
+        self.notify(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": uri.as_str(),
+                    "languageId": lang.lsp_language_id(),
+                    "version": 1,
+                    "text": text
+                }
+            }),
+        )
+        .await?;
+
+        Ok((uri, text, true))
+    }
+
+    pub async fn notify_watched_files(&self, changes: &[(PathBuf, u8)]) {
+        if !self.is_alive() || changes.is_empty() {
+            return;
+        }
+        self.touch();
+        self.record_workspace_mutation();
+
+        let mut file_events = Vec::with_capacity(changes.len());
+        for (path, change_type) in changes {
+            let clean = normalize_existing_path(path);
+            let Ok(uri) = path_to_lsp_uri(&clean) else {
+                continue;
+            };
+            file_events.push(json!({
+                "uri": uri.as_str(),
+                "type": *change_type
+            }));
+
+            let key = normalized_path_key(&clean);
+            if *change_type == 3 {
+                let removed = self.open_docs.lock().await.remove(&key).is_some();
+                if removed {
+                    let _ = self
+                        .notify(
+                            "textDocument/didClose",
+                            json!({ "textDocument": { "uri": uri.as_str() } }),
+                        )
+                        .await;
+                }
+                continue;
+            }
+
+            let is_open = self.open_docs.lock().await.contains_key(&key);
+            if is_open && clean.is_file() {
+                if let Ok(bytes) = tokio::fs::read(&clean).await {
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        let mtime = tokio::fs::metadata(&clean)
+                            .await
+                            .ok()
+                            .and_then(|m| m.modified().ok());
+                        let hash = hash_str(&text);
+                        let mut next_ver = None;
+                        {
+                            let mut docs = self.open_docs.lock().await;
+                            if let Some(entry) = docs.get_mut(&key) {
+                                if entry.content_hash != hash || entry.mtime != mtime {
+                                    entry.version += 1;
+                                    entry.mtime = mtime;
+                                    entry.content_hash = hash;
+                                    next_ver = Some(entry.version);
+                                }
+                            }
+                        }
+                        if let Some(version) = next_ver {
+                            let _ = self
+                                .notify(
+                                    "textDocument/didChange",
+                                    json!({
+                                        "textDocument": {
+                                            "uri": uri.as_str(),
+                                            "version": version
+                                        },
+                                        "contentChanges": [{ "text": text }]
+                                    }),
+                                )
+                                .await;
+                            let _ = self
+                                .notify(
+                                    "textDocument/didSave",
+                                    json!({
+                                        "textDocument": { "uri": uri.as_str() }
+                                    }),
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !file_events.is_empty() {
+            let _ = self
+                .notify(
+                    "workspace/didChangeWatchedFiles",
+                    json!({ "changes": file_events }),
+                )
+                .await;
+        }
     }
 
     pub async fn wait_for_indexing(&self, max_wait: Duration) {
@@ -372,10 +511,11 @@ impl LspClient {
         lang: LangId,
         timeout: Duration,
     ) -> Result<Vec<Diagnostic>, String> {
+        self.touch();
         let clean = normalize_existing_path(path);
         let key = normalized_path_key(&clean);
         let seq_before = self.state.diag_seq.load(Ordering::Acquire) as u64;
-        let (uri, _) = self.sync_document(&clean, lang).await?;
+        let (uri, _, changed_or_opened) = self.sync_document(&clean, lang).await?;
         self.wait_for_indexing(timeout).await;
 
         if self.capabilities.get("diagnosticProvider").is_some() {
@@ -391,26 +531,58 @@ impl LspClient {
             if let Ok(val) = pull_res {
                 if let Some(items) = val.get("items") {
                     if let Ok(parsed) = serde_json::from_value::<Vec<Diagnostic>>(items.clone()) {
+                        let seq = (self.state.diag_seq.fetch_add(1, Ordering::AcqRel) + 1) as u64;
+                        self.state
+                            .diagnostics
+                            .lock()
+                            .await
+                            .insert(key, (seq, parsed.clone()));
                         return Ok(parsed);
+                    }
+                } else if val
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| k == "unchanged")
+                {
+                    if let Some((_, cached)) = self.state.diagnostics.lock().await.get(&key) {
+                        return Ok(cached.clone());
                     }
                 }
             }
         }
 
-        let wait_cap = timeout.min(Duration::from_secs(6));
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        let edit_ms = self.last_edit_ms.load(Ordering::Acquire);
+        let edit_seq = self.last_edit_diag_seq.load(Ordering::Acquire);
+        let recent_workspace_edit = edit_ms > 0 && now_ms.saturating_sub(edit_ms) < 3500;
+        let min_fresh_seq = if recent_workspace_edit {
+            seq_before.max(edit_seq)
+        } else {
+            seq_before
+        };
+
+        let wait_cap = if !changed_or_opened && recent_workspace_edit {
+            timeout.min(Duration::from_millis(2500))
+        } else {
+            timeout.min(Duration::from_secs(6))
+        };
         let deadline = Instant::now() + wait_cap;
         loop {
             let notified = self.state.diag_notify.notified();
             {
                 let map = self.state.diagnostics.lock().await;
                 if let Some((seq, diags)) = map.get(&key) {
-                    if *seq > seq_before || self.started_at.elapsed() > Duration::from_secs(2) {
+                    if *seq > min_fresh_seq
+                        || (!changed_or_opened
+                            && !recent_workspace_edit
+                            && self.started_at.elapsed() > Duration::from_secs(2))
+                    {
                         return Ok(diags.clone());
                     }
                 }
             }
             let now = Instant::now();
-            if now >= deadline {
+            if now >= deadline || !self.is_alive() {
                 break;
             }
             let _ = tokio::time::timeout(deadline - now, notified).await;
@@ -432,7 +604,23 @@ impl LspClient {
         }
         self.state.exited.store(true, Ordering::Release);
         let mut child = self.child.lock().await;
-        let _ = child.kill().await;
+        let child_pid = child.id();
+        if tokio::time::timeout(Duration::from_millis(350), child.wait())
+            .await
+            .is_err()
+        {
+            #[cfg(windows)]
+            if let Some(pid) = child_pid {
+                let mut tk = tokio::process::Command::new("taskkill.exe");
+                tk.args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW);
+                let _ = tk.status().await;
+            }
+            let _ = child.kill().await;
+        }
     }
 
     async fn dead_server_error(&self, method: &str) -> String {
@@ -599,7 +787,7 @@ async fn handle_incoming_message(
                     .and_then(Value::as_array)
                     .map(|a| a.len())
                     .unwrap_or(1);
-                Value::Array(vec![Value::Null; count])
+                Value::Array(vec![json!({}); count])
             }
             "workspace/workspaceFolders" => json!([
                 { "uri": root_uri, "name": root_name }

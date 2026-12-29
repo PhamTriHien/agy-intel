@@ -1,17 +1,19 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use lsp_types::{
     CallHierarchyIncomingCall, CallHierarchyItem, CallHierarchyOutgoingCall, Diagnostic,
-    DiagnosticSeverity, DocumentSymbol, DocumentSymbolResponse, GotoDefinitionResponse, Hover,
-    HoverContents, Location, MarkedString, SymbolInformation, WorkspaceSymbolResponse,
+    DiagnosticSeverity, DocumentChangeOperation, DocumentChanges, DocumentSymbol,
+    DocumentSymbolResponse, GotoDefinitionResponse, Hover, HoverContents, Location, MarkedString,
+    OneOf, ResourceOp, SymbolInformation, TextEdit, Uri, WorkspaceEdit, WorkspaceSymbolResponse,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tree_sitter::Node;
 
 use crate::ast::languages::LangId;
@@ -20,18 +22,27 @@ use crate::ast::symbols::{collapse_single_line, node_text, parse_source};
 use crate::lsp::client::LspClient;
 use crate::lsp::registry::{probe_lsp_family, LspAvailability, LspFamily};
 use crate::lsp::root::find_project_root;
+use crate::ops::checks::path_within_workspace;
 use crate::util::paths::{
     display_relative, lsp_uri_to_path, one_based_col_to_utf16, resolve_cwd, resolve_path,
     utf16_col_to_one_based_char, utf8_byte_to_utf16_col,
 };
 
-#[derive(Debug, Clone, Deserialize)]
+const DEFAULT_IDLE_TTL_SECS: u64 = 600;
+const DEFAULT_MAX_SESSIONS: usize = 3;
+
+type SessionKey = (LspFamily, PathBuf);
+type StartLockMap = HashMap<SessionKey, Arc<Mutex<()>>>;
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct LspQueryItem {
     pub op: String,
     pub file: Option<String>,
     pub line: Option<u32>,
     pub column: Option<u32>,
     pub symbol: Option<String>,
+    #[serde(rename = "newName")]
+    pub new_name: Option<String>,
     pub language: Option<String>,
 }
 
@@ -40,12 +51,22 @@ pub struct WarmSessionInfo {
     pub family: &'static str,
     pub root_dir: PathBuf,
     pub uptime_secs: u64,
+    pub idle_secs: u64,
     pub cached_diag_files: usize,
     pub server_version: String,
 }
 
+struct LspPoolInner {
+    sessions: Mutex<HashMap<SessionKey, Arc<LspClient>>>,
+    start_locks: Mutex<StartLockMap>,
+    idle_ttl: Option<Duration>,
+    max_sessions: usize,
+    reaper_started: AtomicBool,
+}
+
+#[derive(Clone)]
 pub struct LspPool {
-    sessions: Mutex<HashMap<(LspFamily, PathBuf), Arc<LspClient>>>,
+    inner: Arc<LspPoolInner>,
 }
 
 impl Default for LspPool {
@@ -56,13 +77,92 @@ impl Default for LspPool {
 
 impl LspPool {
     pub fn new() -> Self {
+        let idle_ttl = match std::env::var("AGY_INTEL_LSP_IDLE_SEC")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            None => Some(Duration::from_secs(DEFAULT_IDLE_TTL_SECS)),
+            Some(0) => None,
+            Some(v) => Some(Duration::from_secs(v.clamp(10, 7200))),
+        };
+        let max_sessions = std::env::var("AGY_INTEL_LSP_MAX_SESSIONS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_MAX_SESSIONS)
+            .clamp(1, 16);
+
+        Self::with_limits(idle_ttl, max_sessions)
+    }
+
+    pub fn with_limits(idle_ttl: Option<Duration>, max_sessions: usize) -> Self {
         Self {
-            sessions: Mutex::new(HashMap::new()),
+            inner: Arc::new(LspPoolInner {
+                sessions: Mutex::new(HashMap::new()),
+                start_locks: Mutex::new(HashMap::new()),
+                idle_ttl,
+                max_sessions: max_sessions.clamp(1, 16),
+                reaper_started: AtomicBool::new(false),
+            }),
         }
     }
 
+    pub fn limits(&self) -> (Option<u64>, usize) {
+        (
+            self.inner.idle_ttl.map(|d| d.as_secs()),
+            self.inner.max_sessions,
+        )
+    }
+
+    fn ensure_reaper_started(&self) {
+        let Some(ttl) = self.inner.idle_ttl else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        if self.inner.reaper_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
+        let weak = Arc::downgrade(&self.inner);
+        let tick_ms = ((ttl.as_millis() as u64) / 2).clamp(250, 30_000);
+        let tick = Duration::from_millis(tick_ms);
+
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(tick).await;
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                let expired: Vec<Arc<LspClient>> = {
+                    let mut guard = inner.sessions.lock().await;
+                    let keys_to_reap: Vec<(LspFamily, PathBuf)> = guard
+                        .iter()
+                        .filter_map(|(k, c)| {
+                            if !c.is_alive() || c.idle_duration() >= ttl {
+                                Some(k.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    let mut out = Vec::with_capacity(keys_to_reap.len());
+                    for k in keys_to_reap {
+                        if let Some(c) = guard.remove(&k) {
+                            out.push(c);
+                        }
+                    }
+                    out
+                };
+                for client in expired {
+                    client.shutdown().await;
+                }
+            }
+        });
+    }
+
     pub async fn active_sessions_info(&self) -> Vec<WarmSessionInfo> {
-        let guard = self.sessions.lock().await;
+        let guard = self.inner.sessions.lock().await;
         let mut list = Vec::new();
         for ((family, root), client) in guard.iter() {
             if !client.is_alive() {
@@ -72,6 +172,7 @@ impl LspPool {
                 family: family.as_str(),
                 root_dir: root.clone(),
                 uptime_secs: client.started_at.elapsed().as_secs(),
+                idle_secs: client.idle_duration().as_secs(),
                 cached_diag_files: client.cached_diag_file_count().await,
                 server_version: client.server_version.clone(),
             });
@@ -82,7 +183,7 @@ impl LspPool {
 
     pub async fn shutdown_all(&self) -> usize {
         let drained: Vec<Arc<LspClient>> = {
-            let mut guard = self.sessions.lock().await;
+            let mut guard = self.inner.sessions.lock().await;
             guard.drain().map(|(_, c)| c).collect()
         };
         let count = drained.len();
@@ -92,17 +193,65 @@ impl LspPool {
         count
     }
 
+    pub async fn notify_files_changed(&self, changes: &[(PathBuf, u8)]) {
+        if changes.is_empty() {
+            return;
+        }
+        let warm: Vec<(PathBuf, Arc<LspClient>)> = {
+            let guard = self.inner.sessions.lock().await;
+            guard
+                .iter()
+                .filter(|(_, c)| c.is_alive())
+                .map(|((_, root), c)| (root.clone(), Arc::clone(c)))
+                .collect()
+        };
+        for (root, client) in warm {
+            let subset: Vec<(PathBuf, u8)> = changes
+                .iter()
+                .filter(|(p, _)| path_within_workspace(p, &root))
+                .cloned()
+                .collect();
+            if !subset.is_empty() {
+                client.notify_watched_files(&subset).await;
+            }
+        }
+    }
+
     async fn get_or_start(
         &self,
         family: LspFamily,
         root_dir: PathBuf,
         timeout: Duration,
     ) -> Result<(Arc<LspClient>, bool), String> {
+        self.ensure_reaper_started();
+        let key = (family, root_dir.clone());
+
         {
-            let mut guard = self.sessions.lock().await;
-            let key = (family, root_dir.clone());
+            let mut guard = self.inner.sessions.lock().await;
             if let Some(existing) = guard.get(&key) {
                 if existing.is_alive() {
+                    existing.touch();
+                    return Ok((Arc::clone(existing), false));
+                }
+                guard.remove(&key);
+            }
+        }
+
+        let start_mutex = {
+            let mut locks = self.inner.start_locks.lock().await;
+            Arc::clone(
+                locks
+                    .entry(key.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _start_guard = start_mutex.lock().await;
+
+        {
+            let mut guard = self.inner.sessions.lock().await;
+            if let Some(existing) = guard.get(&key) {
+                if existing.is_alive() {
+                    existing.touch();
                     return Ok((Arc::clone(existing), false));
                 }
                 guard.remove(&key);
@@ -124,17 +273,33 @@ impl LspPool {
         };
 
         let client =
-            LspClient::spawn_and_initialize(family, &cmd_spec, root_dir.clone(), timeout).await?;
+            LspClient::spawn_and_initialize(family, &cmd_spec, root_dir, timeout).await?;
 
-        let mut guard = self.sessions.lock().await;
-        let key = (family, root_dir);
-        if let Some(raced) = guard.get(&key) {
-            if raced.is_alive() {
-                client.shutdown().await;
-                return Ok((Arc::clone(raced), false));
+        let evicted = {
+            let mut guard = self.inner.sessions.lock().await;
+            guard.retain(|_, c| c.is_alive());
+            let mut victims = Vec::new();
+            while guard.len() >= self.inner.max_sessions {
+                let oldest_key = guard
+                    .iter()
+                    .max_by_key(|(_, c)| c.idle_duration())
+                    .map(|(k, _)| k.clone());
+                let Some(vk) = oldest_key else {
+                    break;
+                };
+                if let Some(vc) = guard.remove(&vk) {
+                    victims.push(vc);
+                }
             }
+            guard.insert(key, Arc::clone(&client));
+            victims
+        };
+
+        drop(_start_guard);
+        for old in evicted {
+            old.shutdown().await;
         }
-        guard.insert(key, Arc::clone(&client));
+
         Ok((client, true))
     }
 
@@ -154,18 +319,42 @@ impl LspPool {
         let base_cwd = resolve_cwd(cwd)?;
         let timeout = Duration::from_secs(timeout_sec.unwrap_or(25).clamp(5, 60));
 
+        if requests.len() == 1 {
+            let header_label = format_request_header(1, &requests[0]);
+            return Ok(match self.execute_single(&base_cwd, &requests[0], timeout).await {
+                Ok(body) => format!("== {header_label} ==\n{body}\n"),
+                Err(err) => format!("== {header_label} [ERROR] ==\n  {err}\n"),
+            });
+        }
+
+        let sem = Arc::new(Semaphore::new(6));
+        let mut handles = Vec::with_capacity(requests.len());
+
+        for (idx, item) in requests.iter().cloned().enumerate() {
+            let pool = self.clone();
+            let cwd_clone = base_cwd.clone();
+            let sem_clone = Arc::clone(&sem);
+            handles.push(tokio::spawn(async move {
+                let header_label = format_request_header(idx + 1, &item);
+                let Ok(_permit) = sem_clone.acquire().await else {
+                    return format!("== {header_label} [ERROR] ==\n  semaphore closed\n");
+                };
+                match pool.execute_single(&cwd_clone, &item, timeout).await {
+                    Ok(body) => format!("== {header_label} ==\n{body}\n"),
+                    Err(err) => format!("== {header_label} [ERROR] ==\n  {err}\n"),
+                }
+            }));
+        }
+
         let mut out = String::new();
-        for (idx, item) in requests.iter().enumerate() {
+        for (idx, h) in handles.into_iter().enumerate() {
             if idx > 0 {
                 out.push('\n');
             }
-            let header_label = format_request_header(idx + 1, item);
-            match self.execute_single(&base_cwd, item, timeout).await {
-                Ok(body) => {
-                    let _ = writeln!(out, "== {header_label} ==\n{body}");
-                }
-                Err(err) => {
-                    let _ = writeln!(out, "== {header_label} [ERROR] ==\n  {err}");
+            match h.await {
+                Ok(section) => out.push_str(&section),
+                Err(join_err) => {
+                    let _ = writeln!(out, "== #{} [ERROR] ==\n  worker panicked: {join_err}", idx + 1);
                 }
             }
         }
@@ -181,11 +370,7 @@ impl LspPool {
         let op = item.op.trim().to_ascii_lowercase();
 
         if op == "workspace_symbols" {
-            let query_str = item
-                .symbol
-                .as_deref()
-                .unwrap_or("")
-                .trim();
+            let query_str = item.symbol.as_deref().unwrap_or("").trim();
             if query_str.is_empty() {
                 return Err("op 'workspace_symbols' requires non-empty 'symbol' query".to_string());
             }
@@ -237,7 +422,7 @@ impl LspPool {
             return Ok(format_diagnostics(&root, &file_path, &diags));
         }
 
-        let (uri, text) = client.sync_document(&file_path, lang).await?;
+        let (uri, text, _) = client.sync_document(&file_path, lang).await?;
         client.wait_for_indexing(timeout).await;
 
         if op == "document_symbols" {
@@ -295,8 +480,7 @@ impl LspPool {
                         timeout,
                     )
                     .await?;
-                let locs: Vec<Location> =
-                    serde_json::from_value(val).unwrap_or_default();
+                let locs: Vec<Location> = serde_json::from_value(val).unwrap_or_default();
                 Ok(format_locations(&root, &locs))
             }
             "hover" => {
@@ -336,8 +520,30 @@ impl LspPool {
                     Ok(format_outgoing_calls(&root, &calls))
                 }
             }
+            "rename_preview" => {
+                let new_name = item
+                    .new_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "op 'rename_preview' requires non-empty 'newName'".to_string()
+                    })?;
+                let val = client
+                    .request(
+                        "textDocument/rename",
+                        json!({
+                            "textDocument": { "uri": uri.as_str() },
+                            "position": { "line": line0, "character": utf16_col },
+                            "newName": new_name
+                        }),
+                        timeout,
+                    )
+                    .await?;
+                Ok(format_rename_preview(&root, val, new_name))
+            }
             other => Err(format!(
-                "unsupported lsp_query op '{other}'; expected one of: definition, references, hover, type_definition, implementation, diagnostics, document_symbols, workspace_symbols, incoming_calls, outgoing_calls"
+                "unsupported lsp_query op '{other}'; expected one of: definition, references, hover, type_definition, implementation, diagnostics, document_symbols, workspace_symbols, incoming_calls, outgoing_calls, rename_preview"
             )),
         }
     }
@@ -406,9 +612,7 @@ pub fn resolve_lsp_position(
         if let Some(sym) = sym_trimmed {
             return Err(format!("symbol '{sym}' not found on line {line1}"));
         }
-        let first_non_ws = line_text
-            .find(|c: char| !c.is_whitespace())
-            .unwrap_or(0);
+        let first_non_ws = line_text.find(|c: char| !c.is_whitespace()).unwrap_or(0);
         return Ok((line0 as u32, utf8_byte_to_utf16_col(line_text, first_non_ws)));
     }
 
@@ -490,6 +694,11 @@ fn format_request_header(index: usize, item: &LspQueryItem) -> String {
     if let Some(s) = item.symbol.as_deref() {
         if !s.trim().is_empty() {
             parts.push(format!("sym='{}'", s.trim()));
+        }
+    }
+    if let Some(nn) = item.new_name.as_deref() {
+        if !nn.trim().is_empty() {
+            parts.push(format!("newName='{}'", nn.trim()));
         }
     }
     parts.join(" ")
@@ -706,7 +915,7 @@ fn format_workspace_symbols(root: &Path, val: Value) -> String {
                         out.push('\n');
                     }
                     let loc_str = match &sym.location {
-                        lsp_types::OneOf::Left(loc) => lsp_uri_to_path(&loc.uri)
+                        OneOf::Left(loc) => lsp_uri_to_path(&loc.uri)
                             .map(|p| {
                                 format!(
                                     "{}:L{}",
@@ -715,7 +924,7 @@ fn format_workspace_symbols(root: &Path, val: Value) -> String {
                                 )
                             })
                             .unwrap_or_else(|| loc.uri.as_str().to_string()),
-                        lsp_types::OneOf::Right(ws_loc) => lsp_uri_to_path(&ws_loc.uri)
+                        OneOf::Right(ws_loc) => lsp_uri_to_path(&ws_loc.uri)
                             .map(|p| display_relative(root, &p))
                             .unwrap_or_else(|| ws_loc.uri.as_str().to_string()),
                     };
@@ -785,4 +994,185 @@ fn format_outgoing_calls(root: &Path, calls: &[CallHierarchyOutgoingCall]) -> St
         let _ = write!(out, "  callee {} ({loc}:L{line1})", c.to.name);
     }
     out
+}
+
+fn format_rename_preview(root: &Path, val: Value, new_name: &str) -> String {
+    if val.is_null() {
+        return "  (rename returned null / no applicable symbol)".to_string();
+    }
+    let Ok(ws_edit) = serde_json::from_value::<WorkspaceEdit>(val) else {
+        return "  (unrecognized WorkspaceEdit response)".to_string();
+    };
+
+    let mut per_uri: HashMap<String, (Uri, Vec<TextEdit>)> = HashMap::new();
+    let mut resource_notes: Vec<String> = Vec::new();
+
+    if let Some(changes) = ws_edit.changes {
+        for (uri, edits) in changes {
+            let key = uri.as_str().to_string();
+            per_uri
+                .entry(key)
+                .or_insert_with(|| (uri, Vec::new()))
+                .1
+                .extend(edits);
+        }
+    }
+
+    if let Some(doc_changes) = ws_edit.document_changes {
+        match doc_changes {
+            DocumentChanges::Edits(td_edits) => {
+                for tde in td_edits {
+                    let uri = tde.text_document.uri;
+                    let key = uri.as_str().to_string();
+                    let entry = &mut per_uri.entry(key).or_insert_with(|| (uri, Vec::new())).1;
+                    for item in tde.edits {
+                        match item {
+                            OneOf::Left(te) => entry.push(te),
+                            OneOf::Right(ate) => entry.push(ate.text_edit),
+                        }
+                    }
+                }
+            }
+            DocumentChanges::Operations(ops) => {
+                for op in ops {
+                    match op {
+                        DocumentChangeOperation::Edit(tde) => {
+                            let uri = tde.text_document.uri;
+                            let key = uri.as_str().to_string();
+                            let entry =
+                                &mut per_uri.entry(key).or_insert_with(|| (uri, Vec::new())).1;
+                            for item in tde.edits {
+                                match item {
+                                    OneOf::Left(te) => entry.push(te),
+                                    OneOf::Right(ate) => entry.push(ate.text_edit),
+                                }
+                            }
+                        }
+                        DocumentChangeOperation::Op(res_op) => match res_op {
+                            ResourceOp::Create(c) => {
+                                resource_notes.push(format!("  [file create] {}", c.uri.as_str()));
+                            }
+                            ResourceOp::Rename(r) => {
+                                let old_disp = lsp_uri_to_path(&r.old_uri)
+                                    .map(|p| display_relative(root, &p))
+                                    .unwrap_or_else(|| r.old_uri.as_str().to_string());
+                                let new_disp = lsp_uri_to_path(&r.new_uri)
+                                    .map(|p| display_relative(root, &p))
+                                    .unwrap_or_else(|| r.new_uri.as_str().to_string());
+                                resource_notes
+                                    .push(format!("  [file rename] {old_disp} -> {new_disp}"));
+                            }
+                            ResourceOp::Delete(d) => {
+                                resource_notes.push(format!("  [file delete] {}", d.uri.as_str()));
+                            }
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    if per_uri.is_empty() && resource_notes.is_empty() {
+        return "  (0 rename edits)".to_string();
+    }
+
+    let mut ordered_files: Vec<(String, Option<PathBuf>, Vec<TextEdit>)> = per_uri
+        .into_values()
+        .map(|(uri, mut edits)| {
+            edits.sort_by_key(|e| (e.range.start.line, e.range.start.character));
+            let path_opt = lsp_uri_to_path(&uri);
+            let disp = path_opt
+                .as_ref()
+                .map(|p| display_relative(root, p))
+                .unwrap_or_else(|| uri.as_str().to_string());
+            (disp, path_opt, edits)
+        })
+        .collect();
+    ordered_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let total_edits: usize = ordered_files.iter().map(|(_, _, e)| e.len()).sum();
+    let file_count = ordered_files.len();
+
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        "  preview rename -> '{new_name}' ({total_edits} edit(s) across {file_count} file(s); disk untouched)"
+    );
+
+    for note in &resource_notes {
+        let _ = write!(out, "\n{note}");
+    }
+
+    let mut shown = 0usize;
+    for (disp, path_opt, edits) in &ordered_files {
+        let lines: Vec<String> = path_opt
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|s| s.lines().map(ToOwned::to_owned).collect())
+            .unwrap_or_default();
+
+        for te in edits {
+            if shown >= 80 {
+                break;
+            }
+            let s_line0 = te.range.start.line as usize;
+            let line1 = s_line0 + 1;
+            let line_str = lines.get(s_line0).map(String::as_str).unwrap_or("");
+            let col1 = utf16_col_to_one_based_char(line_str, te.range.start.character);
+            let old_span = extract_utf16_line_span(
+                line_str,
+                te.range.start.character,
+                if te.range.end.line == te.range.start.line {
+                    Some(te.range.end.character)
+                } else {
+                    None
+                },
+            );
+            let new_preview = collapse_single_line(&te.new_text, 80);
+            let context_preview = collapse_single_line(line_str.trim(), 100);
+            let _ = write!(
+                out,
+                "\n  {disp}:L{line1}:C{col1}  `{old_span}` -> `{new_preview}`  ({context_preview})"
+            );
+            shown += 1;
+        }
+        if shown >= 80 {
+            break;
+        }
+    }
+
+    if total_edits > shown {
+        let _ = write!(out, "\n  ... (+{} more rename edits)", total_edits - shown);
+    }
+    out
+}
+
+fn extract_utf16_line_span(line: &str, start_u16: u32, end_u16: Option<u32>) -> String {
+    let mut u16_pos = 0u32;
+    let mut start_byte = line.len();
+    let mut end_byte = line.len();
+    let target_end = end_u16.unwrap_or(u32::MAX);
+
+    for (b_idx, ch) in line.char_indices() {
+        if u16_pos == start_u16 {
+            start_byte = b_idx;
+        }
+        if u16_pos == target_end {
+            end_byte = b_idx;
+            break;
+        }
+        u16_pos += ch.len_utf16() as u32;
+        if u16_pos > start_u16 && start_byte == line.len() {
+            start_byte = b_idx;
+        }
+        if u16_pos >= target_end {
+            end_byte = b_idx + ch.len_utf8();
+            break;
+        }
+    }
+    if start_byte <= end_byte && end_byte <= line.len() {
+        collapse_single_line(&line[start_byte..end_byte], 60)
+    } else {
+        String::new()
+    }
 }

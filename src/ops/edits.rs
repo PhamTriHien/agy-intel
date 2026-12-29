@@ -1,14 +1,18 @@
+use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::lsp::pool::LspPool;
 use crate::ops::checks::{
     allow_outside_cwd, fold_compact_output, lexical_normalize, path_within_workspace,
     run_single_shell_command,
 };
-use crate::util::paths::{display_relative, normalize_existing_path, resolve_cwd, strip_verbatim_prefix};
+use crate::util::paths::{
+    display_relative, normalize_existing_path, resolve_cwd, strip_verbatim_prefix,
+};
 
 const MAX_EDIT_FILES: usize = 50;
 const MAX_EDIT_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -38,11 +42,20 @@ struct StagedWrite {
     path: PathBuf,
     rel_display: String,
     final_bytes: Vec<u8>,
+    original_bytes: Option<Vec<u8>>,
+    lsp_change_type: u8,
     summary: String,
     diff_preview: Option<String>,
 }
 
 pub async fn execute_apply_edits(args: &Value) -> Result<String, String> {
+    execute_apply_edits_with_lsp(args, None).await
+}
+
+pub async fn execute_apply_edits_with_lsp(
+    args: &Value,
+    lsp_pool: Option<&LspPool>,
+) -> Result<String, String> {
     let base_cwd = resolve_cwd(args.get("cwd").and_then(Value::as_str))?;
     let raw_edits = args
         .get("edits")
@@ -74,9 +87,10 @@ pub async fn execute_apply_edits(args: &Value) -> Result<String, String> {
 
     let mut staged: Vec<StagedWrite> = Vec::new();
     let mut errors: Vec<(String, String)> = Vec::new();
+    let mut seen_targets: HashSet<String> = HashSet::with_capacity(specs.len());
 
     for spec in &specs {
-        match stage_single_file(&base_cwd, spec, allow_outside, want_diff) {
+        match stage_single_file(&base_cwd, spec, allow_outside, want_diff, &mut seen_targets) {
             Ok(sw) => staged.push(sw),
             Err(err) => {
                 errors.push((spec.path.clone(), err));
@@ -95,32 +109,47 @@ pub async fn execute_apply_edits(args: &Value) -> Result<String, String> {
         return Err(msg.trim_end().to_string());
     }
 
-    let mut committed = Vec::new();
+    let mut committed: Vec<&StagedWrite> = Vec::new();
     if !dry_run {
         for sw in &staged {
             if let Some(parent) = sw.path.parent() {
                 if let Err(e) = std::fs::create_dir_all(parent) {
+                    if !best_effort {
+                        let rb = rollback_committed_writes(&committed);
+                        return Err(format!(
+                            "failed creating parent directory for '{}': {e} (rolled back {rb} prior file(s))",
+                            sw.rel_display
+                        ));
+                    }
                     errors.push((
                         sw.rel_display.clone(),
                         format!("failed to create parent directory: {e}"),
                     ));
-                    if !best_effort {
-                        return Err(format!(
-                            "failed creating parent directory for '{}': {e}",
-                            sw.rel_display
-                        ));
-                    }
                     continue;
                 }
             }
             if let Err(e) = std::fs::write(&sw.path, &sw.final_bytes) {
-                errors.push((sw.rel_display.clone(), format!("disk write error: {e}")));
                 if !best_effort {
-                    return Err(format!("disk write error on '{}': {e}", sw.rel_display));
+                    let rb = rollback_committed_writes(&committed);
+                    return Err(format!(
+                        "disk write error on '{}': {e} (rolled back {rb} prior file(s))",
+                        sw.rel_display
+                    ));
                 }
+                errors.push((sw.rel_display.clone(), format!("disk write error: {e}")));
                 continue;
             }
             committed.push(sw);
+        }
+
+        if !committed.is_empty() {
+            if let Some(pool) = lsp_pool {
+                let changed: Vec<(PathBuf, u8)> = committed
+                    .iter()
+                    .map(|sw| (sw.path.clone(), sw.lsp_change_type))
+                    .collect();
+                pool.notify_files_changed(&changed).await;
+            }
         }
     } else {
         committed.extend(staged.iter());
@@ -202,11 +231,43 @@ pub async fn execute_apply_edits(args: &Value) -> Result<String, String> {
     Ok(out.trim_end().to_string())
 }
 
+fn rollback_committed_writes(committed: &[&StagedWrite]) -> usize {
+    let mut restored = 0usize;
+    for sw in committed.iter().rev() {
+        let res = match &sw.original_bytes {
+            Some(orig) => std::fs::write(&sw.path, orig),
+            None => std::fs::remove_file(&sw.path),
+        };
+        if res.is_ok() {
+            restored += 1;
+        }
+    }
+    restored
+}
+
+fn normalized_write_key(path: &Path) -> String {
+    let clean = if path.exists() {
+        normalize_existing_path(path)
+    } else {
+        lexical_normalize(&strip_verbatim_prefix(path))
+    };
+    let s = clean.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    {
+        s.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s
+    }
+}
+
 fn stage_single_file(
     base_cwd: &Path,
     spec: &FileEditSpec,
     allow_outside: bool,
     want_diff: bool,
+    seen_targets: &mut HashSet<String>,
 ) -> Result<StagedWrite, String> {
     let has_create = spec.create.is_some();
     let has_hunks = spec.hunks.as_ref().is_some_and(|h| !h.is_empty());
@@ -216,17 +277,39 @@ fn stage_single_file(
 
     let resolved = resolve_guarded_write_path(base_cwd, &spec.path, allow_outside)?;
     let rel_display = display_relative(base_cwd, &resolved);
+    let target_key = normalized_write_key(&resolved);
+    if !seen_targets.insert(target_key) {
+        return Err(format!(
+            "duplicate target file '{rel_display}' in same apply_edits batch; combine all hunks for this file into one entry"
+        ));
+    }
 
     if let Some(create_content) = &spec.create {
         let overwrite = spec.overwrite.unwrap_or(false);
-        if resolved.exists() && !overwrite {
+        let existed = resolved.exists();
+        if existed && !overwrite {
             return Err("file already exists (set overwrite=true to replace)".to_string());
         }
+        let original_bytes = if existed {
+            let meta = std::fs::metadata(&resolved)
+                .map_err(|e| format!("cannot stat existing '{}': {e}", resolved.display()))?;
+            if !meta.is_file() {
+                return Err("target exists and is not a regular file".to_string());
+            }
+            Some(
+                std::fs::read(&resolved)
+                    .map_err(|e| format!("failed to read existing '{}': {e}", resolved.display()))?,
+            )
+        } else {
+            None
+        };
         let line_count = create_content.lines().count();
         return Ok(StagedWrite {
             path: resolved,
             rel_display,
             final_bytes: create_content.as_bytes().to_vec(),
+            original_bytes,
+            lsp_change_type: if existed { 2 } else { 1 },
             summary: format!(
                 "created ({} bytes, {} lines)",
                 create_content.len(),
@@ -314,10 +397,14 @@ fn stage_single_file(
                     if global_matches.len() == 1 {
                         let (ms, me) = global_matches[0];
                         let actual_line = byte_to_line(&line_starts, ms);
-                        let expected_anchor = hunk.start_line.or(hunk.end_line).unwrap_or(actual_line);
+                        let expected_anchor =
+                            hunk.start_line.or(hunk.end_line).unwrap_or(actual_line);
                         let drift = actual_line.abs_diff(expected_anchor);
                         if drift <= MAX_DRIFT_LINES {
-                            drift_notes.push(format!("hunk #{} auto-recovered at L{actual_line} (drift {drift}L)", h_idx + 1));
+                            drift_notes.push(format!(
+                                "hunk #{} auto-recovered at L{actual_line} (drift {drift}L)",
+                                h_idx + 1
+                            ));
                             planned.push((ms, me, repl_lf, h_idx + 1));
                             continue;
                         }
@@ -381,6 +468,8 @@ fn stage_single_file(
         path: resolved,
         rel_display,
         final_bytes,
+        original_bytes: Some(raw_bytes),
+        lsp_change_type: 2,
         summary,
         diff_preview: if want_diff && !diff_buf.is_empty() {
             Some(diff_buf.trim_end().to_string())

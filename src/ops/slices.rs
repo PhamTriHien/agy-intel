@@ -134,7 +134,7 @@ fn read_symbol_spec(base_cwd: &Path, spec: &str) -> String {
         if idx > 0 {
             out.push('\n');
         }
-        if let Some(matched) = find_symbol_in_tree(&outline.symbols, sym_query, None) {
+        if let Some(matched) = find_symbol_in_tree(&outline.symbols, sym_query) {
             let s = matched.start_line.max(1).min(lines.len().max(1));
             let e = matched.end_line.max(s).min(lines.len().max(1));
             let _ = writeln!(
@@ -157,27 +157,194 @@ fn read_symbol_spec(base_cwd: &Path, spec: &str) -> String {
     out.trim_end().to_string()
 }
 
-fn find_symbol_in_tree<'a>(
-    nodes: &'a [SymbolNode],
-    query: &str,
-    parent_name: Option<&str>,
-) -> Option<&'a SymbolNode> {
-    let normalized_q = query.replace("::", ".");
+fn find_symbol_in_tree<'a>(nodes: &'a [SymbolNode], query: &str) -> Option<&'a SymbolNode> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((wanted_parent, wanted_leaf)) = split_qualified_symbol(trimmed) {
+        find_qualified_symbol(nodes, wanted_parent, wanted_leaf, None, None)
+    } else {
+        find_unqualified_symbol(nodes, trimmed)
+    }
+}
+
+fn find_unqualified_symbol<'a>(nodes: &'a [SymbolNode], wanted: &str) -> Option<&'a SymbolNode> {
     for node in nodes {
-        if node.name == query {
+        if node.name == wanted {
             return Some(node);
         }
-        if let Some(parent) = parent_name {
-            let dot_qual = format!("{parent}.{}", node.name);
-            if dot_qual == normalized_q || parent.ends_with(&format!(" {}", query.split('.').next().unwrap_or(""))) && node.name == query.rsplit('.').next().unwrap_or("") {
-                return Some(node);
-            }
+    }
+    let wanted_no_gen = strip_generics(wanted);
+    for node in nodes {
+        if strip_generics(&node.name) == wanted_no_gen {
+            return Some(node);
         }
-        if let Some(child_hit) = find_symbol_in_tree(&node.children, query, Some(&node.name)) {
-            return Some(child_hit);
+    }
+    for node in nodes {
+        if let Some(hit) = find_unqualified_symbol(&node.children, wanted) {
+            return Some(hit);
         }
     }
     None
+}
+
+fn find_qualified_symbol<'a>(
+    nodes: &'a [SymbolNode],
+    wanted_parent: &str,
+    wanted_leaf: &str,
+    immediate_parent: Option<&str>,
+    qualified_parent: Option<&str>,
+) -> Option<&'a SymbolNode> {
+    if let Some(imm) = immediate_parent {
+        if parent_matches(imm, qualified_parent, wanted_parent) {
+            for node in nodes {
+                if leaf_matches(&node.name, wanted_leaf) {
+                    return Some(node);
+                }
+            }
+        }
+    }
+    for node in nodes {
+        let next_qual = match qualified_parent {
+            Some(prefix) => format!("{prefix}.{}", node.name),
+            None => node.name.clone(),
+        };
+        if let Some(hit) = find_qualified_symbol(
+            &node.children,
+            wanted_parent,
+            wanted_leaf,
+            Some(&node.name),
+            Some(&next_qual),
+        ) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn split_qualified_symbol(query: &str) -> Option<(&str, &str)> {
+    let bytes = query.as_bytes();
+    let mut depth = 0usize;
+    let mut last_sep: Option<(usize, usize)> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => {
+                depth += 1;
+                i += 1;
+            }
+            b'>' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b':' if depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == b':' => {
+                last_sep = Some((i, 2));
+                i += 2;
+            }
+            b'.' if depth == 0 => {
+                last_sep = Some((i, 1));
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let (pos, sep_len) = last_sep?;
+    let left = query[..pos].trim();
+    let right = query[pos + sep_len..].trim();
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    Some((left, right))
+}
+
+fn leaf_matches(node_name: &str, wanted_leaf: &str) -> bool {
+    node_name == wanted_leaf || strip_generics(node_name) == strip_generics(wanted_leaf)
+}
+
+fn parent_matches(immediate_parent: &str, qualified_parent: Option<&str>, wanted_parent: &str) -> bool {
+    let wanted_norm = wanted_parent.trim().replace("::", ".");
+    let wanted_no_gen = strip_generics(wanted_parent);
+    let wanted_no_gen_norm = wanted_no_gen.replace("::", ".");
+
+    for stem in container_stems(immediate_parent) {
+        let stem_norm = stem.replace("::", ".");
+        if stem == wanted_parent
+            || stem == wanted_no_gen
+            || stem_norm == wanted_norm
+            || stem_norm == wanted_no_gen_norm
+        {
+            return true;
+        }
+    }
+
+    if let Some(qual) = qualified_parent {
+        for stem in container_stems(qual) {
+            let stem_norm = stem.replace("::", ".");
+            if stem == wanted_parent
+                || stem == wanted_no_gen
+                || stem_norm == wanted_norm
+                || stem_norm == wanted_no_gen_norm
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn container_stems(name: &str) -> Vec<String> {
+    let mut stems = Vec::new();
+    push_stem_variants(&mut stems, name);
+    if let Some((trait_side, type_side)) = name.split_once(" for ") {
+        push_stem_variants(&mut stems, trait_side);
+        push_stem_variants(&mut stems, type_side);
+    }
+    stems
+}
+
+fn push_stem_variants(stems: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim().trim_start_matches("impl ").trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    push_unique(stems, trimmed.to_string());
+
+    let no_gen = strip_generics(trimmed);
+    push_unique(stems, no_gen.clone());
+
+    if let Some((_, tail)) = no_gen.rsplit_once("::") {
+        let t = tail.trim();
+        if !t.is_empty() {
+            push_unique(stems, t.to_string());
+        }
+    }
+    if let Some(lt) = trimmed.find('<') {
+        if let Some((_, tail_head)) = trimmed[..lt].rsplit_once("::") {
+            let combined = format!("{}{}", tail_head.trim(), &trimmed[lt..]);
+            push_unique(stems, combined);
+        }
+    }
+}
+
+fn push_unique(vec: &mut Vec<String>, val: String) {
+    if !val.is_empty() && !vec.contains(&val) {
+        vec.push(val);
+    }
+}
+
+fn strip_generics(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '<' => depth += 1,
+            '>' if depth > 0 => depth -= 1,
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
 }
 
 fn read_utf8_lines(path: &Path) -> Result<Vec<String>, String> {

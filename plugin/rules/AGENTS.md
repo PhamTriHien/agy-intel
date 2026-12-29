@@ -9,9 +9,9 @@ Built-in `read_file` is locally allowlisted (`~7ms`, `46 KB / 800 lines`, `0` cl
 | Read exact AST symbol bodies (`path::sym,Type.m`) or tight multi-file slices (`path:s-e`) | `read_slices` (up to 30 slices/call) |
 | `>=2` literal/regex/glob/fuzzy/read-only `git` queries across files or repos | `batch_search` (in-process Rust ripgrep, 1–20 queries/call) |
 | Structural `definitions`, comment/string-free `references`, `calls` (`caller -> callee`), `imports`, or S-expr | `ast_query` |
-| Compiler-backed types (`hover`), `definition`, `references`, `diagnostics`, call hierarchy | `lsp_query` (1–15 ops/call; 1-based `line` + `symbol` auto-resolves UTF-16 columns) |
+| Compiler-backed types (`hover`), `definition`, `references`, `diagnostics`, call hierarchy, `rename_preview` | `lsp_query` (1–15 parallel ops/call; 1-based `line` + `symbol` auto-resolves UTF-16 columns; idle LSPs auto-reap) |
 | Single-file edit without `verify`, OR large file creations / edits `>8 KB` | Built-in `edit_file` / `write_file` |
-| `>=2`-file atomic edits (compact `<=8 KB`), OR edit + inline `verify` | `apply_edits` (pass `edits` as compact JSON array string; `bestEffort: true` for `>=3` files) |
+| `>=2`-file atomic edits (compact `<=8 KB`), OR edit + inline `verify` | `apply_edits` (pass `edits` as compact JSON array string; auto-syncs warm LSPs; `bestEffort: true` for `>=3` files) |
 | `>=2` concurrent builds/lints/tests (or noisy `>10 KB` logs) | `run_checks` (`outputMode: "full"` mandatory when verifying `0 Warning`; single quick probes stay on `run_command`) |
 
 ## Accuracy & Hygiene Guardrails
