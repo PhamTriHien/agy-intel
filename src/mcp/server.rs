@@ -10,6 +10,10 @@ use crate::ast::symbols::{extract_file_symbols, format_outlines, SymbolOptions};
 use crate::lsp::pool::{LspPool, LspQueryItem};
 use crate::lsp::registry::{probe_lsp_family, LspAvailability, LspFamily};
 use crate::mcp::protocol::{read_mcp_message, write_mcp_message};
+use crate::ops::checks::execute_run_checks;
+use crate::ops::edits::execute_apply_edits;
+use crate::ops::search::execute_batch_search;
+use crate::ops::slices::execute_read_slices;
 use crate::util::budget::{enforce_budget, spill_stats};
 use crate::util::paths::{resolve_cwd, resolve_path};
 
@@ -156,6 +160,34 @@ impl McpServer {
             .map(|n| n as usize);
 
         match name {
+            "batch_search" => {
+                let (raw, is_err) = match execute_batch_search(args).await {
+                    Ok(s) => (s, false),
+                    Err(e) => (format!("batch_search error: {e}"), true),
+                };
+                Ok((enforce_budget(raw, max_chars, "batch_search"), is_err))
+            }
+            "read_slices" => {
+                let (raw, is_err) = match execute_read_slices(args) {
+                    Ok(s) => (s, false),
+                    Err(e) => (format!("read_slices error: {e}"), true),
+                };
+                Ok((enforce_budget(raw, max_chars, "read_slices"), is_err))
+            }
+            "apply_edits" => {
+                let (raw, is_err) = match execute_apply_edits(args).await {
+                    Ok(s) => (s, false),
+                    Err(e) => (format!("apply_edits error: {e}"), true),
+                };
+                Ok((enforce_budget(raw, max_chars, "apply_edits"), is_err))
+            }
+            "run_checks" => {
+                let (raw, is_err) = match execute_run_checks(args).await {
+                    Ok(s) => (s, false),
+                    Err(e) => (format!("run_checks error: {e}"), true),
+                };
+                Ok((enforce_budget(raw, max_chars, "run_checks"), is_err))
+            }
             "ast_symbols" => {
                 let (raw, is_err) = match execute_ast_symbols(args) {
                     Ok(s) => (s, false),
@@ -323,7 +355,11 @@ pub async fn render_intel_status(
     force_refresh: bool,
 ) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "== agy-intel v{} ==", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(
+        out,
+        "== agy-intel v{} (All-in-One: 8 MCP tools + native SessionStart hook) ==",
+        env!("CARGO_PKG_VERSION")
+    );
 
     if shutdown_lsp {
         let closed = pool.shutdown_all().await;
@@ -425,6 +461,128 @@ fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
 
 pub fn tool_definitions() -> Vec<Value> {
     vec![
+        json!({
+            "name": "batch_search",
+            "description": "Run 1-20 concurrent code, path, and read-only git queries in-process via native Rust ripgrep (text, regex, glob, fuzzy, git). Skips lockfiles and *.min.*/*.map unless targeted by path/glob.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cwd": {
+                        "type": "string",
+                        "description": "Absolute project/workspace directory."
+                    },
+                    "queries": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 20,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": {
+                                    "type": "string",
+                                    "enum": ["text", "regex", "glob", "fuzzy", "git"]
+                                },
+                                "pattern": { "type": "string" },
+                                "path": { "type": "string" },
+                                "glob": { "type": "string" },
+                                "fileType": { "type": "string" },
+                                "multiline": { "type": "boolean" },
+                                "outputMode": {
+                                    "type": "string",
+                                    "enum": ["content", "files_with_matches", "count"]
+                                },
+                                "sortBy": {
+                                    "type": "string",
+                                    "enum": ["path", "mtime"]
+                                },
+                                "caseSensitive": { "type": "boolean" },
+                                "contextLines": { "type": "integer", "minimum": 0, "maximum": 10 },
+                                "maxResults": { "type": "integer", "minimum": 1, "maximum": 200 }
+                            },
+                            "required": ["type", "pattern"]
+                        }
+                    },
+                    "maxChars": { "type": "integer", "minimum": 1000, "maximum": 8800 }
+                },
+                "required": ["queries"]
+            }
+        }),
+        json!({
+            "name": "read_slices",
+            "description": "Read targeted numbered line ranges ('path:10-40,80-110') and/or full Tree-sitter AST symbol bodies ('path::fn_name,Type.method') across up to 30 targets in one call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cwd": { "type": "string" },
+                    "lineRanges": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": 30,
+                        "description": "Entries formatted as 'path:start-end[,start2-end2]'."
+                    },
+                    "symbols": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": 30,
+                        "description": "Entries formatted as 'path::sym1[,Type.method]'."
+                    },
+                    "maxChars": { "type": "integer", "minimum": 1000, "maximum": 8800 }
+                }
+            }
+        }),
+        json!({
+            "name": "apply_edits",
+            "description": "Apply atomic or bestEffort multi-file, multi-hunk edits or file creations within workspace cwd, preserving CRLF and UTF-8 BOM, with optional inline verify command. Pass 'edits' as a compact JSON-encoded array string (<=8 KB): '[{\"path\":\"a.rs\",\"hunks\":[{\"target\":\"old\",\"replacement\":\"new\"}]}]'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cwd": { "type": "string", "description": "Absolute workspace root (writes stay inside cwd)." },
+                    "edits": {
+                        "type": "string",
+                        "description": "JSON-encoded array of { path, hunks?: [{ target, replacement, startLine?, endLine?, replaceAll? }], create?: string, overwrite?: boolean }."
+                    },
+                    "dryRun": { "type": "boolean" },
+                    "bestEffort": { "type": "boolean" },
+                    "diff": { "type": "boolean" },
+                    "verify": { "type": "string", "description": "Optional post-edit shell command (<=60s)." },
+                    "verifyTimeoutSec": { "type": "integer", "minimum": 5, "maximum": 60 },
+                    "verifyOutputMode": { "type": "string", "enum": ["full", "compact"] },
+                    "maxChars": { "type": "integer", "minimum": 1000, "maximum": 8800 }
+                },
+                "required": ["edits"]
+            }
+        }),
+        json!({
+            "name": "run_checks",
+            "description": "Run 1-12 independent build, lint, or test commands concurrently. Pass outputMode='full' whenever verifying '0 Warning'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cwd": { "type": "string" },
+                    "commands": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 12,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "command": { "type": "string" },
+                                "cwd": { "type": "string" },
+                                "timeoutSec": { "type": "integer", "minimum": 5, "maximum": 120 }
+                            },
+                            "required": ["command"]
+                        }
+                    },
+                    "concurrency": { "type": "integer", "minimum": 1, "maximum": 8 },
+                    "timeoutSec": { "type": "integer", "minimum": 5, "maximum": 120 },
+                    "outputMode": { "type": "string", "enum": ["compact", "full"] },
+                    "failFast": { "type": "boolean" },
+                    "maxChars": { "type": "integer", "minimum": 1000, "maximum": 8800 }
+                },
+                "required": ["commands"]
+            }
+        }),
         json!({
             "name": "ast_symbols",
             "description": "Extract accurate Tree-sitter AST symbol trees, declaration signatures, imports, and syntax errors across 1-40 files (Rust, TypeScript, TSX, JavaScript, Python, Java, C, C++, Go, Dart). Prefer over regex outliners on macro/generic/nested code.",

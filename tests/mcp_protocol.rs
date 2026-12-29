@@ -76,8 +76,64 @@ fn mcp_newline_framing_end_to_end() {
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     assert_eq!(
         names,
-        vec!["ast_symbols", "ast_query", "lsp_query", "intel_status"]
+        vec![
+            "batch_search",
+            "read_slices",
+            "apply_edits",
+            "run_checks",
+            "ast_symbols",
+            "ast_query",
+            "lsp_query",
+            "intel_status",
+        ]
     );
+
+    // 3b. tools/call -> batch_search + read_slices + apply_edits(dryRun)
+    let search_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "batch_search",
+                "arguments": {
+                    "cwd": repo_root,
+                    "queries": [
+                        { "type": "text", "pattern": "McpServer", "path": "src/main.rs" },
+                        { "type": "glob", "pattern": "*.toml" }
+                    ]
+                }
+            }
+        }),
+    );
+    assert_eq!(search_resp["result"]["isError"], false);
+    let search_txt = search_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(search_txt.contains("Cargo.toml") && search_txt.contains("src/main.rs"));
+
+    let dry_edit_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "apply_edits",
+                "arguments": {
+                    "cwd": repo_root,
+                    "dryRun": true,
+                    "edits": "[{\"path\":\"src/lib.rs\",\"hunks\":[{\"target\":\"pub mod ast;\",\"replacement\":\"pub mod ast;\"}]}]"
+                }
+            }
+        }),
+    );
+    assert_eq!(dry_edit_resp["result"]["isError"], false);
+    assert!(dry_edit_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("[DRY-RUN] 1 file(s) succeeded"));
 
     // 4. tools/call -> ast_symbols on src/main.rs
     let sym_resp = send_recv(

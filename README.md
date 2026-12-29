@@ -1,19 +1,21 @@
-# agy-intel
+# agy-intel (v0.2.0 — All-in-One Native Rust Edition)
 
-Native Rust **Tree-sitter AST** and **Live LSP Bridge** MCP plugin for Google Antigravity, designed to run alongside `agy-fast` with zero tool overlap and compact context rules.
+Self-contained native Rust **Task-Latency Accelerator**, **10-Language Tree-sitter AST Engine**, and **Persistent Live LSP Bridge** for Google Antigravity — replacing Node-based `agy-fast` in a single ~15 MB standalone executable (~2 MB idle RAM, zero Node.js runtime).
 
-## Features
+## Included Components
 
-- **10 Compiled Tree-sitter Dialects (100% Offline, Zero External Runtime):**
-  `rust`, `typescript`, `tsx`, `javascript`, `python`, `java`, `c`, `cpp`, `go`, `dart`.
-- **4 Batched, Flat-Schema Read-Only MCP Tools (`agy-intel_intel`):**
-  1. `ast_symbols` — Hierarchical AST symbol trees, concise signatures, imports, and real syntax error (`ERROR`/`MISSING`) diagnostics across up to 40 files per call.
-  2. `ast_query` — Structural AST queries across a project (`definitions`, comment/string-free `references` with enclosing declaration scope, `calls` with `caller -> callee`, `imports`, and `tree_sitter_query` S-expression captures).
-  3. `lsp_query` — Persistent live Language Server client pool supporting 1–15 batched semantic operations (`definition`, `references`, `hover`, `type_definition`, `implementation`, `diagnostics`, `document_symbols`, `workspace_symbols`, `incoming_calls`, `outgoing_calls`) with automatic project-root discovery and automatic `symbol` -> UTF-16 column resolution.
-  4. `intel_status` — Introspects compiled Tree-sitter ABIs, verifies local LSP binaries (detecting broken `rustup` proxy shims), lists warm LSP sessions, and optionally shuts them down (`shutdownLsp: true`).
-- **Antigravity Desktop Compatible:**
-  - Configured in `lazy` mode by default (avoiding Desktop `hub-2.43.1` eager tool drops).
-  - Enforces `<= 8,800` UTF-8 byte tool output cap with automatic spill files in `%USERPROFILE%\.gemini\cache\agy-intel\spills\`.
+### 1. Native `SessionStart` Hook (`agy-intel --hook session-start`)
+- Injects a `<1.5 KB` repository snapshot (branch, clean/dirty count, top 3 commits, project manifests, directory layout, and `>24,000 B` rule truncation warnings) in ~15ms with zero Node cold start.
+
+### 2. 8 Batched MCP Tools (`agy-intel_intel`)
+1. `batch_search` — In-process Rust `ripgrep` (`grep-searcher` + `grep-regex` + `ignore` + `globset`) running 1–20 concurrent `text`, `regex`, `glob`, `fuzzy`, and read-only `git` queries per call.
+2. `read_slices` — Multi-file line-range (`path:10-40,80-110`) and Tree-sitter AST symbol-body (`path::fn_name,Type.method`) reader.
+3. `apply_edits` — Atomic / `bestEffort` multi-file, multi-hunk patcher & creator with strict workspace `cwd` write boundary, binary/non-UTF-8 protection, CRLF & UTF-8 BOM preservation, `<=50`-line drift auto-recovery, compact diff, and inline `verify`.
+4. `run_checks` — Concurrent build/lint/test runner (1–12 commands, `concurrency` 1–8, `outputMode: "compact" | "full"`, `failFast`, `CI=1` default).
+5. `ast_symbols` — Hierarchical Tree-sitter AST symbol trees, declaration headers, imports, and syntax error (`ERROR`/`MISSING`) diagnostics across 1–40 files (`rust`, `typescript`, `tsx`, `javascript`, `python`, `java`, `c`, `cpp`, `go`, `dart`).
+6. `ast_query` — Structural AST queries (`definitions`, comment/string-free `references` with enclosing declaration scope, `calls` with `caller -> callee`, `imports`, and `tree_sitter_query` S-expression captures).
+7. `lsp_query` — Persistent live Language Server client pool supporting 1–15 batched semantic operations (`definition`, `references`, `hover`, `type_definition`, `implementation`, `diagnostics`, `document_symbols`, `workspace_symbols`, `incoming_calls`, `outgoing_calls`) with `rust-analyzer` `experimental/serverStatus` quiescence tracking and automatic `symbol` -> UTF-16 column resolution.
+8. `intel_status` — Introspects compiled Tree-sitter ABIs, verifies local LSP binaries (detecting broken `rustup` proxy shims), lists warm LSP sessions, and supports `shutdownLsp: true` to free RAM.
 
 ## Supported Local LSP Servers
 
