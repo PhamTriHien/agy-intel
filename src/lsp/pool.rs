@@ -197,12 +197,8 @@ impl LspPool {
                 .and_then(|f| resolve_path(Some(&base_cwd.to_string_lossy()), f).ok())
                 .unwrap_or_else(|| base_cwd.to_path_buf());
             let root = find_project_root(&anchor, family, Some(base_cwd));
-            let (client, freshly_started) = self.get_or_start(family, root.clone(), timeout).await?;
-            if freshly_started {
-                client
-                    .wait_for_indexing(timeout.min(Duration::from_secs(6)))
-                    .await;
-            }
+            let (client, _) = self.get_or_start(family, root.clone(), timeout).await?;
+            client.wait_for_indexing(timeout).await;
             let val = client
                 .request("workspace/symbol", json!({ "query": query_str }), timeout)
                 .await?;
@@ -232,7 +228,7 @@ impl LspPool {
             })?;
         let family = LspFamily::from_lang(lang);
         let root = find_project_root(&file_path, family, Some(base_cwd));
-        let (client, freshly_started) = self.get_or_start(family, root.clone(), timeout).await?;
+        let (client, _) = self.get_or_start(family, root.clone(), timeout).await?;
 
         if op == "diagnostics" {
             let diags = client
@@ -242,11 +238,7 @@ impl LspPool {
         }
 
         let (uri, text) = client.sync_document(&file_path, lang).await?;
-        if freshly_started {
-            client
-                .wait_for_indexing(timeout.min(Duration::from_secs(6)))
-                .await;
-        }
+        client.wait_for_indexing(timeout).await;
 
         if op == "document_symbols" {
             let val = client

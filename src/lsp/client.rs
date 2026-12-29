@@ -35,6 +35,7 @@ struct SharedState {
     diag_seq: AtomicI64,
     diag_notify: Notify,
     active_progress: Mutex<HashSet<String>>,
+    ra_quiescent: AtomicBool,
     progress_notify: Notify,
     stderr_tail: Mutex<VecDeque<String>>,
     exited: AtomicBool,
@@ -101,6 +102,7 @@ impl LspClient {
             diag_seq: AtomicI64::new(0),
             diag_notify: Notify::new(),
             active_progress: Mutex::new(HashSet::new()),
+            ra_quiescent: AtomicBool::new(family != LspFamily::Rust),
             progress_notify: Notify::new(),
             stderr_tail: Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)),
             exited: AtomicBool::new(false),
@@ -172,6 +174,9 @@ impl LspClient {
                     "callHierarchy": { "dynamicRegistration": false },
                     "publishDiagnostics": { "relatedInformation": true },
                     "diagnostic": { "dynamicRegistration": false }
+                },
+                "experimental": {
+                    "serverStatusNotification": true
                 }
             }
         });
@@ -197,6 +202,35 @@ impl LspClient {
     }
 
     pub async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "LSP request '{method}' timed out after {}s",
+                    timeout.as_secs()
+                ));
+            }
+            match self.request_once(method, params.clone(), deadline - now).await {
+                Ok(val) => return Ok(val),
+                Err(err)
+                    if (err.contains("LSP error (-32801)")
+                        || err.contains("LSP error (-32802)"))
+                        && Instant::now() + Duration::from_millis(250) < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    async fn request_once(
         &self,
         method: &str,
         params: Value,
@@ -317,23 +351,18 @@ impl LspClient {
         loop {
             let notified = self.state.progress_notify.notified();
             {
+                let quiescent = self.state.ra_quiescent.load(Ordering::Acquire);
                 let active = self.state.active_progress.lock().await;
-                if active.is_empty() {
+                if quiescent && active.is_empty() {
                     return;
                 }
             }
             let now = Instant::now();
-            if now >= deadline {
+            if now >= deadline || !self.is_alive() {
                 return;
             }
             let remaining = deadline - now;
-            if tokio::time::timeout(remaining.min(Duration::from_millis(500)), notified)
-                .await
-                .is_err()
-                && Instant::now() >= deadline
-            {
-                return;
-            }
+            let _ = tokio::time::timeout(remaining.min(Duration::from_millis(500)), notified).await;
         }
     }
 
@@ -347,6 +376,7 @@ impl LspClient {
         let key = normalized_path_key(&clean);
         let seq_before = self.state.diag_seq.load(Ordering::Acquire) as u64;
         let (uri, _) = self.sync_document(&clean, lang).await?;
+        self.wait_for_indexing(timeout).await;
 
         if self.capabilities.get("diagnosticProvider").is_some() {
             let pull_res = self
@@ -620,6 +650,14 @@ async fn handle_incoming_message(
                             .await
                             .insert(key, (seq, parsed.diagnostics));
                         state.diag_notify.notify_waiters();
+                    }
+                }
+            }
+            "experimental/serverStatus" => {
+                if let Some(q) = msg.pointer("/params/quiescent").and_then(Value::as_bool) {
+                    state.ra_quiescent.store(q, Ordering::Release);
+                    if q {
+                        state.progress_notify.notify_waiters();
                     }
                 }
             }

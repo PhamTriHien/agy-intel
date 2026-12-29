@@ -103,6 +103,38 @@ fn detects_syntax_errors_accurately() {
 }
 
 #[test]
+fn rust_mod_functions_are_fn_while_impl_and_trait_are_method() {
+    let src = r#"
+pub trait Handler {
+    fn on_event(&self);
+}
+pub struct Worker;
+impl Handler for Worker {
+    fn on_event(&self) {}
+}
+mod tests {
+    fn test_helper() {}
+}
+"#;
+    let outline = extract_source_symbols(LangId::Rust, src, &SymbolOptions::default()).unwrap();
+    let trait_node = outline.symbols.iter().find(|s| s.name == "Handler").unwrap();
+    assert_eq!(trait_node.children[0].kind, "method");
+    assert_eq!(trait_node.children[0].name, "on_event");
+
+    let impl_node = outline
+        .symbols
+        .iter()
+        .find(|s| s.name == "Handler for Worker")
+        .unwrap();
+    assert_eq!(impl_node.children[0].kind, "method");
+
+    let mod_node = outline.symbols.iter().find(|s| s.name == "tests").unwrap();
+    assert_eq!(mod_node.kind, "mod");
+    assert_eq!(mod_node.children[0].kind, "fn");
+    assert_eq!(mod_node.children[0].name, "test_helper");
+}
+
+#[test]
 fn ast_queries_exclude_comments_and_strings_and_capture_calls() {
     let dir = tempfile::tempdir().unwrap();
     let rs_file = dir.path().join("engine.rs");

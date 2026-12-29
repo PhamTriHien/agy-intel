@@ -147,3 +147,95 @@ async fn live_dart_lsp_semantic_queries_and_diagnostics() {
     assert_eq!(closed, 1);
     assert!(pool.active_sessions_info().await.is_empty());
 }
+
+#[tokio::test]
+async fn live_rust_analyzer_semantic_queries() {
+    let probe = probe_lsp_family(LspFamily::Rust, true).await;
+    assert!(
+        matches!(probe, LspAvailability::Available(_)),
+        "expected rust-analyzer to be installed and detected, got: {probe:?}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"agy_intel_ra_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let src_dir = dir.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    std::fs::write(
+        src_dir.join("lib.rs"),
+        "pub fn add_pair(left: i64, right: i64) -> i64 {\n    left + right\n}\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        src_dir.join("main.rs"),
+        "use agy_intel_ra_fixture::add_pair;\n\nfn main() {\n    let total = add_pair(7, 11);\n    println!(\"{total}\");\n}\n",
+    )
+    .unwrap();
+
+    let pool = LspPool::new();
+    let cwd_str = dir.path().to_string_lossy().to_string();
+
+    let batch_out = pool
+        .execute_batch(
+            Some(&cwd_str),
+            &[
+                LspQueryItem {
+                    op: "hover".to_string(),
+                    file: Some("src/main.rs".to_string()),
+                    line: Some(4),
+                    column: None,
+                    symbol: Some("add_pair".to_string()),
+                    language: None,
+                },
+                LspQueryItem {
+                    op: "definition".to_string(),
+                    file: Some("src/main.rs".to_string()),
+                    line: Some(4),
+                    column: None,
+                    symbol: Some("add_pair".to_string()),
+                    language: None,
+                },
+                LspQueryItem {
+                    op: "references".to_string(),
+                    file: Some("src/lib.rs".to_string()),
+                    line: Some(1),
+                    column: None,
+                    symbol: Some("add_pair".to_string()),
+                    language: None,
+                },
+                LspQueryItem {
+                    op: "diagnostics".to_string(),
+                    file: Some("src/main.rs".to_string()),
+                    line: None,
+                    column: None,
+                    symbol: None,
+                    language: None,
+                },
+            ],
+            Some(35),
+        )
+        .await
+        .expect("live rust-analyzer batch should succeed");
+
+    assert!(
+        batch_out.contains("add_pair") && batch_out.contains("i64"),
+        "expected Rust hover type signature in:\n{batch_out}"
+    );
+    assert!(
+        batch_out.contains("src/lib.rs:L1"),
+        "expected definition jump to src/lib.rs:L1 in:\n{batch_out}"
+    );
+    assert!(
+        batch_out.contains("src/main.rs:L4"),
+        "expected reference in src/main.rs:L4 in:\n{batch_out}"
+    );
+
+    let closed = pool.shutdown_all().await;
+    assert_eq!(closed, 1);
+    assert!(pool.active_sessions_info().await.is_empty());
+}

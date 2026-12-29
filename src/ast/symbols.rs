@@ -415,7 +415,12 @@ fn classify_rust(
 ) -> Option<SymbolNode> {
     let sym_kind = match kind {
         "function_item" | "function_signature_item" => {
-            if node.parent().is_some_and(|p| p.kind() == "declaration_list") {
+            let is_impl_or_trait_method = node.parent().is_some_and(|p| {
+                p.kind() == "declaration_list"
+                    && p.parent()
+                        .is_some_and(|gp| matches!(gp.kind(), "impl_item" | "trait_item"))
+            });
+            if is_impl_or_trait_method {
                 "method"
             } else {
                 "fn"
