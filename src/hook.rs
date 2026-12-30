@@ -142,14 +142,33 @@ pub async fn build_snapshot_text(workspace: &Path) -> String {
     }
 
     if !is_root {
-        let manifests: Vec<&str> = PROJECT_MANIFESTS
+        let root_manifests: Vec<&'static str> = PROJECT_MANIFESTS
             .iter()
             .copied()
             .filter(|m| workspace.join(m).is_file())
             .collect();
-        if !manifests.is_empty() {
-            let _ = writeln!(out, "Project: {}", manifests.join(", "));
-            let ready_lsps = detect_ready_lsps_for_manifests(&manifests);
+        if !root_manifests.is_empty() {
+            let _ = writeln!(out, "Project: {}", root_manifests.join(", "));
+        }
+
+        let (sub_entries, sub_manifests) = collect_depth1_subprojects(workspace);
+        if !sub_entries.is_empty() {
+            let total_subs = sub_entries.len();
+            let mut preview: Vec<String> = sub_entries.into_iter().take(5).collect();
+            if total_subs > 5 {
+                preview.push(format!("+{} more", total_subs - 5));
+            }
+            let _ = writeln!(out, "Subprojects: {}", preview.join(", "));
+        }
+
+        let mut all_manifests = root_manifests;
+        for sm in sub_manifests {
+            if !all_manifests.contains(&sm) {
+                all_manifests.push(sm);
+            }
+        }
+        if !all_manifests.is_empty() {
+            let ready_lsps = detect_ready_lsps_for_manifests(&all_manifests);
             if !ready_lsps.is_empty() {
                 let _ = writeln!(out, "Live LSP ready: {}", ready_lsps.join(", "));
             }
@@ -177,6 +196,53 @@ pub async fn build_snapshot_text(workspace: &Path) -> String {
     }
 
     out
+}
+
+fn collect_depth1_subprojects(workspace: &Path) -> (Vec<String>, Vec<&'static str>) {
+    let Ok(rd) = std::fs::read_dir(workspace) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut subdirs = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || IGNORED_LAYOUT_NAMES.contains(&name.as_str()) {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            subdirs.push((name, entry.path()));
+        }
+    }
+    subdirs.sort_by_key(|a| a.0.to_ascii_lowercase());
+
+    let mut raw_pairs: Vec<(String, &'static str)> = Vec::new();
+    let mut distinct_manifests: Vec<&'static str> = Vec::new();
+
+    for (dname, dpath) in subdirs.into_iter().take(32) {
+        for &m in PROJECT_MANIFESTS {
+            if dpath.join(m).is_file() {
+                if !distinct_manifests.contains(&m) {
+                    distinct_manifests.push(m);
+                }
+                raw_pairs.push((dname.clone(), m));
+            }
+        }
+    }
+
+    // Place the first occurrence of each distinct manifest type ahead of duplicates so multi-language monorepos stay visible
+    let mut seen_types: Vec<&'static str> = Vec::new();
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    for (dname, m) in raw_pairs {
+        let label = format!("{dname}/{m}");
+        if !seen_types.contains(&m) {
+            seen_types.push(m);
+            primary.push(label);
+        } else {
+            secondary.push(label);
+        }
+    }
+    primary.extend(secondary);
+    (primary, distinct_manifests)
 }
 
 fn detect_ready_lsps_for_manifests(manifests: &[&str]) -> Vec<&'static str> {

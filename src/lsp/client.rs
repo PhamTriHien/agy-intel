@@ -564,28 +564,66 @@ impl LspClient {
         let wait_cap = if !changed_or_opened && recent_workspace_edit {
             timeout.min(Duration::from_millis(2500))
         } else {
-            timeout.min(Duration::from_secs(6))
+            timeout.min(Duration::from_secs(12))
         };
         let deadline = Instant::now() + wait_cap;
+        let mut settled_empty = false;
         loop {
-            let notified = self.state.diag_notify.notified();
-            {
-                let map = self.state.diagnostics.lock().await;
-                if let Some((seq, diags)) = map.get(&key) {
-                    if *seq > min_fresh_seq
+            let diag_fut = self.state.diag_notify.notified();
+            let prog_fut = self.state.progress_notify.notified();
+            let busy = !self.state.active_progress.lock().await.is_empty()
+                || !self.state.ra_quiescent.load(Ordering::Acquire);
+
+            if !busy {
+                let candidate = {
+                    let map = self.state.diagnostics.lock().await;
+                    map.get(&key).cloned()
+                };
+                if let Some((seq, diags)) = candidate {
+                    let is_fresh = seq > min_fresh_seq
                         || (!changed_or_opened
                             && !recent_workspace_edit
-                            && self.started_at.elapsed() > Duration::from_secs(2))
-                    {
-                        return Ok(diags.clone());
+                            && self.started_at.elapsed() > Duration::from_secs(2));
+                    if is_fresh {
+                        if diags.is_empty()
+                            && (changed_or_opened || recent_workspace_edit)
+                            && !settled_empty
+                        {
+                            settled_empty = true;
+                            let settle_wait = deadline
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(180));
+                            if !settle_wait.is_zero() {
+                                let _ = tokio::time::timeout(settle_wait, async {
+                                    tokio::select! {
+                                        _ = diag_fut => {}
+                                        _ = prog_fut => {}
+                                    }
+                                })
+                                .await;
+                            }
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if !rem.is_zero() {
+                                self.wait_for_indexing(rem).await;
+                            }
+                            continue;
+                        }
+                        return Ok(diags);
                     }
                 }
             }
+
             let now = Instant::now();
             if now >= deadline || !self.is_alive() {
                 break;
             }
-            let _ = tokio::time::timeout(deadline - now, notified).await;
+            let _ = tokio::time::timeout(deadline - now, async {
+                tokio::select! {
+                    _ = diag_fut => {}
+                    _ = prog_fut => {}
+                }
+            })
+            .await;
         }
 
         let map = self.state.diagnostics.lock().await;

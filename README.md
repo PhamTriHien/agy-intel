@@ -1,4 +1,4 @@
-# agy-intel (v0.4.0 — All-in-One Native Rust Edition)
+# agy-intel (v0.4.1 — All-in-One Native Rust Edition)
 
 Self-contained native Rust **Concurrent Task-Latency Accelerator**, **Multi-Threaded 10-Language Tree-sitter AST Engine**, and **Persistent Live LSP Bridge** for Google Antigravity — replacing Node-based `agy-fast` in a single ~15 MB standalone executable (~2–5 MB idle RAM, zero Node.js runtime).
 

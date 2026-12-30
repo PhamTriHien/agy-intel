@@ -1,7 +1,7 @@
 {
   "name": "agy-intel",
   "displayName": "agy-intel",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "All-in-One native Rust accelerator for Antigravity: concurrent MCP dispatch, parallel ripgrep batch search (with includeIgnored), atomic multi-file edits with rollback & LSP sync, concurrent checks, native SessionStart snapshots with LSP readiness hints, multi-threaded 10-language Tree-sitter AST, and persistent live LSP semantic queries.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

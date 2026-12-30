@@ -510,3 +510,64 @@ fn native_session_start_hook_outputs_valid_inject_steps_fast() {
         "expected fast native hook startup, took {elapsed_ms}ms"
     );
 }
+
+#[test]
+fn native_session_start_hook_detects_monorepo_subproject_lsps() {
+    let bin = env!("CARGO_BIN_EXE_agy-intel");
+    let dir = tempfile::tempdir().unwrap();
+
+    // Monorepo root has Gradle (no jdtls), while depth-1 subfolders have Rust + TypeScript
+    std::fs::write(dir.path().join("build.gradle"), "plugins {}\n").unwrap();
+    for sub in ["alpha-mod", "beta-mod", "gamma-mod", "delta-mod"] {
+        let p = dir.path().join(sub);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("build.gradle"), "// sub\n").unwrap();
+    }
+    let rust_sub = dir.path().join("rust-core");
+    std::fs::create_dir_all(&rust_sub).unwrap();
+    std::fs::write(
+        rust_sub.join("Cargo.toml"),
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
+    let web_sub = dir.path().join("web-client");
+    std::fs::create_dir_all(&web_sub).unwrap();
+    std::fs::write(web_sub.join("package.json"), "{\"name\":\"web\"}\n").unwrap();
+
+    let mut child = Command::new(bin)
+        .args(["--hook", "session-start"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn hook");
+
+    let payload = json!({ "cwd": dir.path().to_string_lossy() }).to_string();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+
+    let parsed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let msg = parsed["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+
+    assert!(msg.contains("Project: build.gradle"), "got:\n{msg}");
+    assert!(
+        msg.contains("Subprojects:")
+            && msg.contains("rust-core/Cargo.toml")
+            && msg.contains("web-client/package.json"),
+        "expected distinct subprojects prioritized in:\n{msg}"
+    );
+    assert!(
+        msg.contains("Live LSP ready: rust (rust-analyzer), ts/js (typescript-language-server)"),
+        "expected monorepo subproject LSPs detected in:\n{msg}"
+    );
+}
